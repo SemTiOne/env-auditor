@@ -223,6 +223,22 @@ def test_git_dir_excluded(tmp_path):
     assert "GIT_SECRET" not in result.all_keys
 
 
+def test_gitignore_simple_dirs_excluded(tmp_path):
+    make_file(
+        tmp_path / ".gitignore",
+        "# comment\n\n!keep\nignored_dir/\ndocs/guide\n*.log\n",
+    )
+    make_file(tmp_path / "ignored_dir" / "app.py", 'os.environ["IGNORED_DIR_KEY"]\n')
+    make_file(
+        tmp_path / "docs" / "guide" / "app.py", 'os.environ["NESTED_GUIDE_KEY"]\n'
+    )
+    make_file(tmp_path / "app.py", 'os.environ["VISIBLE_KEY"]\n')
+
+    result = scan_directory(tmp_path)
+
+    assert result.all_keys == frozenset({"VISIBLE_KEY", "NESTED_GUIDE_KEY"})
+
+
 def test_extra_exclude_dir(tmp_path):
     make_file(tmp_path / "vendor" / "lib.py", 'os.environ["VENDOR_KEY"]\n')
     make_file(tmp_path / "src" / "app.py", 'os.environ["APP_KEY"]\n')

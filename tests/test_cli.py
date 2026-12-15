@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from env_auditor.cli import main
-from env_auditor.scanner import FILE_SIZE_LIMIT
+from env_auditor.scanner import FILE_SIZE_LIMIT, MAX_LINE_LENGTH
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Helpers
@@ -109,6 +109,21 @@ def test_warns_on_unreadable_file(tmp_path, capsys, monkeypatch):
     captured = capsys.readouterr()
     assert "cannot read" in captured.err
     assert "locked.py" in captured.err
+    assert exc.value.code == 0
+
+
+def test_overlong_line_does_not_print_warning(tmp_path, capsys):
+    make_project(tmp_path, code="", env_content="")
+    (tmp_path / "long.py").write_text(
+        "x" * (MAX_LINE_LENGTH + 1) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        main([str(tmp_path), "--env", str(tmp_path / ".env.example")])
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "PASS" in captured.out
     assert exc.value.code == 0
 
 
