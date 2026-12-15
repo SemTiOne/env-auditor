@@ -6,7 +6,7 @@ from enum import Enum
 from env_auditor.config import EnvAuditorConfig
 from env_auditor.differ import DiffResult, diff_keys
 from env_auditor.parser import ParsedEnvFile
-from env_auditor.scanner import ScanResult
+from env_auditor.scanner import ScanResult, ScanSnapshot
 
 
 class AuditStatus(str, Enum):
@@ -19,7 +19,7 @@ class AuditStatus(str, Enum):
 @dataclass(frozen=True)
 class AuditResult:
     diff: DiffResult
-    scan: ScanResult
+    scan: ScanSnapshot
     status: AuditStatus
     ignore_stale: bool = False
     ignore_missing: bool = False
@@ -40,8 +40,9 @@ def evaluate_audit(
     parsed_env: ParsedEnvFile,
 ) -> AuditResult:
     """Compare keys and compute the audit verdict."""
+    scan_snapshot = ScanSnapshot.from_scan_result(scan)
     diff = diff_keys(
-        code_keys=scan.all_keys,
+        code_keys=scan_snapshot.all_keys,
         documented_keys=parsed_env.all_keys,
         empty_keys=parsed_env.empty_keys,
     )
@@ -67,7 +68,7 @@ def evaluate_audit(
 
     return AuditResult(
         diff=diff,
-        scan=scan,
+        scan=scan_snapshot,
         status=status,
         ignore_stale=cfg.ignore_stale,
         ignore_missing=cfg.ignore_missing,

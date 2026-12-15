@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,12 @@ from env_auditor.differ import diff_keys
 from env_auditor.models import DiagnosticCode, ScanDiagnostic
 from env_auditor.parser import ParsedEnvFile
 from env_auditor.reporter import render_json, render_text
-from env_auditor.scanner import Occurrence, ScanResult
+from env_auditor.scanner import (
+    DynamicRef,
+    Occurrence,
+    ScanResult,
+    ScanSnapshot,
+)
 
 
 def scan_with(*keys: str, diagnostics: tuple[ScanDiagnostic, ...] = ()) -> ScanResult:
@@ -29,7 +35,7 @@ def env_with(**values: str) -> ParsedEnvFile:
 def result_with(status: AuditStatus) -> AuditResult:
     return AuditResult(
         diff=diff_keys(frozenset(), frozenset(), frozenset()),
-        scan=ScanResult(),
+        scan=ScanSnapshot.from_scan_result(ScanResult()),
         status=status,
     )
 
@@ -109,7 +115,7 @@ def test_exit_code_cannot_be_set_independently():
     with pytest.raises(TypeError):
         AuditResult(
             diff=diff_keys(frozenset(), frozenset(), frozenset()),
-            scan=ScanResult(),
+            scan=ScanSnapshot.from_scan_result(ScanResult()),
             status=AuditStatus.PASS,
             exit_code=1,  # type: ignore[call-arg]
         )
@@ -139,4 +145,57 @@ def test_scan_diagnostics_stay_on_scan_result():
         EnvAuditorConfig(), scan_with(diagnostics=(diagnostic,)), env_with()
     )
 
-    assert result.scan.diagnostics == [diagnostic]
+    assert result.scan.diagnostics == (diagnostic,)
+
+
+def test_audit_result_snapshots_scan_data():
+    diagnostic = ScanDiagnostic(
+        code=DiagnosticCode.FILE_TOO_LARGE,
+        severity="error",
+        path="big.py",
+        line=None,
+        message="file exceeds the 1 MB scan limit",
+    )
+    scan = scan_with("KEY", diagnostics=(diagnostic,))
+    scan.dynamic_refs.append(DynamicRef(file="app.py", line=2, raw="env[key]"))
+    scan.skipped_files.append("big.py")
+    result = evaluate_audit(EnvAuditorConfig(), scan, env_with(KEY="value"))
+
+    scan.references["KEY"].append(Occurrence(file="other.py", line=9))
+    scan.references["LATE"] = [Occurrence(file="other.py", line=10)]
+    scan.dynamic_refs.clear()
+    scan.skipped_files.clear()
+    scan.diagnostics.clear()
+
+    assert result.scan.references == {"KEY": (Occurrence(file="app.py", line=1),)}
+    assert result.scan.all_keys == frozenset({"KEY"})
+    assert len(result.scan.dynamic_refs) == 1
+    assert result.scan.skipped_files == ("big.py",)
+    assert result.scan.diagnostics == (diagnostic,)
+
+
+def test_audit_result_scan_snapshot_is_immutable():
+    diagnostic = ScanDiagnostic(
+        code=DiagnosticCode.FILE_TOO_LARGE,
+        severity="error",
+        path="big.py",
+        line=None,
+        message="file exceeds the 1 MB scan limit",
+    )
+    scan = scan_with("KEY", diagnostics=(diagnostic,))
+    scan.dynamic_refs.append(DynamicRef(file="app.py", line=2, raw="env[key]"))
+    scan.skipped_files.append("big.py")
+    result = evaluate_audit(EnvAuditorConfig(), scan, env_with(KEY="value"))
+
+    with pytest.raises(FrozenInstanceError):
+        result.status = AuditStatus.FAIL  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        result.scan.references["NEW"] = ()  # type: ignore[index]
+    with pytest.raises(FrozenInstanceError):
+        result.scan.references["KEY"][0].line = 3  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        result.scan.dynamic_refs[0].raw = "changed"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        result.scan.skipped_files.append("other.py")  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        result.scan.diagnostics.append(diagnostic)  # type: ignore[attr-defined]

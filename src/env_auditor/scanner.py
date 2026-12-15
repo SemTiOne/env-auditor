@@ -3,8 +3,10 @@ from __future__ import annotations
 import os
 import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 from env_auditor.models import DiagnosticCode, ScanDiagnostic
 from env_auditor.patterns import (
@@ -60,7 +62,7 @@ DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
 )
 
 
-@dataclass
+@dataclass(frozen=True)
 class Occurrence:
     """A single location where an env var was referenced."""
 
@@ -68,7 +70,7 @@ class Occurrence:
     line: int
 
 
-@dataclass
+@dataclass(frozen=True)
 class DynamicRef:
     """A dynamic env var reference that cannot be statically audited."""
 
@@ -91,6 +93,34 @@ class ScanResult:
     def all_keys(self) -> frozenset[str]:
         """All env var names found in source code."""
         return frozenset(self.references.keys())
+
+
+@dataclass(frozen=True)
+class ScanSnapshot:
+    """Immutable copy of scan data captured at evaluation time."""
+
+    references: Mapping[str, tuple[Occurrence, ...]]
+    dynamic_refs: tuple[DynamicRef, ...]
+    skipped_files: tuple[str, ...]
+    diagnostics: tuple[ScanDiagnostic, ...]
+
+    @classmethod
+    def from_scan_result(cls, scan: ScanResult) -> ScanSnapshot:
+        return cls(
+            references=MappingProxyType(
+                {
+                    key: tuple(occurrences)
+                    for key, occurrences in scan.references.items()
+                }
+            ),
+            dynamic_refs=tuple(scan.dynamic_refs),
+            skipped_files=tuple(scan.skipped_files),
+            diagnostics=tuple(scan.diagnostics),
+        )
+
+    @property
+    def all_keys(self) -> frozenset[str]:
+        return frozenset(self.references)
 
 
 def sanitize_raw(text: str) -> str:
