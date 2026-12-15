@@ -8,7 +8,7 @@ from env_auditor.colors import get_colors
 
 
 def render_text(result: AuditResult, *, use_color: bool = True) -> str:
-    """Render a human-readable report from the evaluated result."""
+    """Render a human-readable audit report."""
     c = get_colors(use_color)
     diff = result.diff
     scan = result.scan
@@ -102,7 +102,7 @@ def render_text(result: AuditResult, *, use_color: bool = True) -> str:
 
 
 def render_json(result: AuditResult) -> str:
-    """Render a machine-readable report from the evaluated result."""
+    """Render a machine-readable JSON audit report."""
     diff = result.diff
     scan = result.scan
     passed = result.passed

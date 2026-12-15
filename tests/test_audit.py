@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
-from env_auditor.audit import AuditStatus, evaluate_audit
+import pytest
+
+from env_auditor.audit import AuditResult, AuditStatus, evaluate_audit
 from env_auditor.config import EnvAuditorConfig
+from env_auditor.differ import diff_keys
 from env_auditor.models import DiagnosticCode, ScanDiagnostic
 from env_auditor.parser import ParsedEnvFile
+from env_auditor.reporter import render_json, render_text
 from env_auditor.scanner import Occurrence, ScanResult
 
 
@@ -19,6 +24,14 @@ def scan_with(*keys: str, diagnostics: tuple[ScanDiagnostic, ...] = ()) -> ScanR
 
 def env_with(**values: str) -> ParsedEnvFile:
     return ParsedEnvFile(path=Path(".env.example"), keys_with_values=values)
+
+
+def result_with(status: AuditStatus) -> AuditResult:
+    return AuditResult(
+        diff=diff_keys(frozenset(), frozenset(), frozenset()),
+        scan=ScanResult(),
+        status=status,
+    )
 
 
 def test_documented_keys_pass():
@@ -87,7 +100,34 @@ def test_ignore_flags_are_carried_on_the_result():
     assert result.ignore_missing is True
 
 
-def test_scan_diagnostics_are_carried_on_the_result():
+def test_exit_code_is_derived_from_status():
+    assert result_with(AuditStatus.PASS).exit_code == 0
+    assert result_with(AuditStatus.FAIL).exit_code == 1
+
+
+def test_exit_code_cannot_be_set_independently():
+    with pytest.raises(TypeError):
+        AuditResult(
+            diff=diff_keys(frozenset(), frozenset(), frozenset()),
+            scan=ScanResult(),
+            status=AuditStatus.PASS,
+            exit_code=1,  # type: ignore[call-arg]
+        )
+
+
+@pytest.mark.parametrize("status", [AuditStatus.PASS, AuditStatus.FAIL])
+def test_text_json_and_exit_code_share_one_verdict(status: AuditStatus):
+    result = result_with(status)
+
+    text = render_text(result, use_color=False)
+    data = json.loads(render_json(result))
+
+    assert f"Result: {status.value.upper()}" in text
+    assert data["result"] == status.value
+    assert result.exit_code == (0 if status is AuditStatus.PASS else 1)
+
+
+def test_scan_diagnostics_stay_on_scan_result():
     diagnostic = ScanDiagnostic(
         code=DiagnosticCode.FILE_TOO_LARGE,
         severity="error",
@@ -99,4 +139,4 @@ def test_scan_diagnostics_are_carried_on_the_result():
         EnvAuditorConfig(), scan_with(diagnostics=(diagnostic,)), env_with()
     )
 
-    assert result.diagnostics == (diagnostic,)
+    assert result.scan.diagnostics == [diagnostic]

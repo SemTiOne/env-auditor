@@ -116,8 +116,9 @@ def scan_directory(
 
     Security guarantees:
     - Symlinks are never followed (followlinks=False).
-    - Files over 1 MB are skipped with a warning to stderr.
-    - Lines over 2000 characters are skipped (ReDoS protection).
+    - Unsupported file types are ignored before any size or read check.
+    - Files over 1 MB are skipped and recorded as FILE_TOO_LARGE diagnostics.
+    - Lines over 2000 characters are skipped and recorded as LINE_TOO_LONG.
     - No file is imported, eval'd, or executed; all reading is raw text.
     - Dynamic reference raw content is sanitized before storage (ANSI injection).
     - Occurrences per key are capped to prevent unbounded memory use.
@@ -128,7 +129,9 @@ def scan_directory(
         extra_exclude: Additional resolved absolute paths to exclude.
 
     Returns:
-        ScanResult containing all references and dynamic refs found.
+        ScanResult containing references, dynamic refs, and diagnostics for
+        anything the scanner could not inspect. Rendering those diagnostics
+        to the user is the CLI's responsibility.
     """
     excluded_names: set[str] = set(DEFAULT_SKIP_DIRS)
     excluded_abs: set[Path] = set()
@@ -180,6 +183,11 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
         root: Scan root, used to compute relative paths for reporting.
         result: Mutable scan result to accumulate into.
     """
+    # Guard: applicable patterns exist for this file type
+    patterns = _get_patterns(filepath)
+    if not patterns:
+        return
+
     # Guard: file size
     try:
         size = filepath.stat().st_size
@@ -198,11 +206,6 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
                 message=f"skipping {rel} (size {size} bytes exceeds 1 MB limit)",
             )
         )
-        return
-
-    # Guard: applicable patterns exist for this file type
-    patterns = _get_patterns(filepath)
-    if not patterns:
         return
 
     # Guard: readable
@@ -324,7 +327,7 @@ def _load_gitignore_dirs(root: Path) -> set[str]:
             encoding="utf-8", errors="replace"
         ).splitlines():
             line = line.strip()
-            if not line or line.startswith("#") or line.startswith("!"):
+            if not line or line.startswith(("#", "!")):
                 continue
             line = line.rstrip("/")
             if "/" not in line and "*" not in line:

@@ -101,7 +101,6 @@ def test_ignore_keys_removes_from_undocumented():
         diff=diff,
         scan=ScanResult(),
         status=AuditStatus.PASS,
-        exit_code=0,
         ignore_keys=frozenset({"IGNORED"}),
     )
 
@@ -127,7 +126,6 @@ def test_ignore_keys_removes_from_stale():
         diff=diff,
         scan=ScanResult(),
         status=AuditStatus.PASS,
-        exit_code=0,
         ignore_keys=frozenset({"STALE_BUT_IGNORED"}),
     )
 

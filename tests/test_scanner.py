@@ -267,6 +267,16 @@ def test_large_file_skipped(tmp_path):
     assert diagnostic.line is None
 
 
+def test_oversized_unsupported_file_is_not_a_diagnostic(tmp_path):
+    big = tmp_path / "image.png"
+    big.write_bytes(b"x" * (FILE_SIZE_LIMIT + 1))
+
+    result = scan_directory(tmp_path)
+
+    assert result.diagnostics == []
+    assert result.skipped_files == []
+
+
 def test_overlong_line_records_diagnostic(tmp_path):
     make_file(tmp_path / "app.py", "x" * (MAX_LINE_LENGTH + 1) + "\n")
     result = scan_directory(tmp_path)
