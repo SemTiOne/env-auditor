@@ -66,9 +66,7 @@ def evaluate_audit(
 
     effective_undoc = diff.undocumented - ignore_keys
     effective_stale = diff.stale - ignore_keys
-    if effective_undoc or diff.required_missing:
-        exit_code = 1
-    elif cfg.strict and effective_stale:
+    if effective_undoc or diff.required_missing or cfg.strict and effective_stale:
         exit_code = 1
     else:
         exit_code = 0

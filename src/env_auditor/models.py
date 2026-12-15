@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal, Optional
+from typing import Literal
 
 Severity = Literal["error", "warning", "info"]
 
@@ -26,5 +26,5 @@ class ScanDiagnostic:
     code: DiagnosticCode
     severity: Severity
     path: str
-    line: Optional[int]
+    line: int | None
     message: str
