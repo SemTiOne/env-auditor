@@ -296,6 +296,7 @@ def _run_audit(
         if diagnostic.code in (
             DiagnosticCode.FILE_TOO_LARGE,
             DiagnosticCode.FILE_UNREADABLE,
+            DiagnosticCode.GITIGNORE_TOO_LARGE,
         ):
             print(f"env-auditor: warning: {diagnostic.message}", file=sys.stderr)
 

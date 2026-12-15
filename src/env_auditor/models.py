@@ -17,6 +17,7 @@ class DiagnosticCode(str, Enum):
     FILE_TOO_LARGE = "FILE_TOO_LARGE"
     LINE_TOO_LONG = "LINE_TOO_LONG"
     FILE_UNREADABLE = "FILE_UNREADABLE"
+    GITIGNORE_TOO_LARGE = "GITIGNORE_TOO_LARGE"
 
 
 @dataclass(frozen=True)

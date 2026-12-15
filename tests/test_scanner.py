@@ -5,7 +5,12 @@ from pathlib import Path
 import pytest
 
 from env_auditor.models import DiagnosticCode
-from env_auditor.scanner import FILE_SIZE_LIMIT, MAX_LINE_LENGTH, scan_directory
+from env_auditor.scanner import (
+    AUX_FILE_SIZE_LIMIT,
+    FILE_SIZE_LIMIT,
+    MAX_LINE_LENGTH,
+    scan_directory,
+)
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Helpers
@@ -237,6 +242,22 @@ def test_gitignore_simple_dirs_excluded(tmp_path):
     result = scan_directory(tmp_path)
 
     assert result.all_keys == frozenset({"VISIBLE_KEY", "NESTED_GUIDE_KEY"})
+
+
+def test_oversized_gitignore_records_diagnostic(tmp_path, capsys):
+    (tmp_path / ".gitignore").write_bytes(b"x" * (AUX_FILE_SIZE_LIMIT + 1))
+    make_file(tmp_path / "ignored_dir" / "app.py", 'os.environ["IGNORED_KEY"]\n')
+
+    result = scan_directory(tmp_path)
+
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.GITIGNORE_TOO_LARGE
+    )
+    assert diagnostic.severity == "warning"
+    assert diagnostic.path == ".gitignore"
+    assert diagnostic.line is None
+    assert "IGNORED_KEY" in result.all_keys
+    assert capsys.readouterr().err == ""
 
 
 def test_extra_exclude_dir(tmp_path):

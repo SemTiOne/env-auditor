@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from env_auditor.cli import main
-from env_auditor.scanner import FILE_SIZE_LIMIT, MAX_LINE_LENGTH
+from env_auditor.scanner import AUX_FILE_SIZE_LIMIT, FILE_SIZE_LIMIT, MAX_LINE_LENGTH
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Helpers
@@ -124,6 +124,18 @@ def test_overlong_line_does_not_print_warning(tmp_path, capsys):
     captured = capsys.readouterr()
     assert captured.err == ""
     assert "PASS" in captured.out
+    assert exc.value.code == 0
+
+
+def test_warns_on_oversized_gitignore(tmp_path, capsys):
+    make_project(tmp_path, code="", env_content="")
+    (tmp_path / ".gitignore").write_bytes(b"x" * (AUX_FILE_SIZE_LIMIT + 1))
+
+    with pytest.raises(SystemExit) as exc:
+        main([str(tmp_path), "--env", str(tmp_path / ".env.example")])
+
+    captured = capsys.readouterr()
+    assert ".gitignore exceeds 512 KB" in captured.err
     assert exc.value.code == 0
 
 

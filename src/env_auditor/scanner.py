@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import re
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -174,9 +173,12 @@ def scan_directory(
             # --exclude src/vendor would also exclude root/vendor, lib/vendor).
             excluded_abs.add(excl)
 
-    excluded_names.update(_load_gitignore_dirs(root))
+    gitignore_dirs, gitignore_diagnostic = _load_gitignore_dirs(root)
+    excluded_names.update(gitignore_dirs)
 
     result = ScanResult()
+    if gitignore_diagnostic is not None:
+        result.diagnostics.append(gitignore_diagnostic)
 
     for dirpath_str, dirnames, filenames in os.walk(str(root), followlinks=False):
         dirpath = Path(dirpath_str)
@@ -329,7 +331,7 @@ def _is_symlink(path: Path) -> bool:
         return False
 
 
-def _load_gitignore_dirs(root: Path) -> set[str]:
+def _load_gitignore_dirs(root: Path) -> tuple[set[str], ScanDiagnostic | None]:
     """Parse top-level .gitignore and return simple directory names to skip.
 
     Best-effort only — handles bare directory names, not globs or negations.
@@ -339,20 +341,26 @@ def _load_gitignore_dirs(root: Path) -> set[str]:
         root: Project root containing the .gitignore file.
 
     Returns:
-        Set of simple directory name strings.
+        Set of simple directory name strings and an optional diagnostic when
+        the .gitignore file is too large to inspect.
     """
     gitignore = root / ".gitignore"
     names: set[str] = set()
     if not gitignore.is_file():
-        return names
+        return names, None
     try:
         if gitignore.stat().st_size > AUX_FILE_SIZE_LIMIT:
-            print(
-                f"env-auditor: warning: .gitignore exceeds "
-                f"{AUX_FILE_SIZE_LIMIT // 1024} KB, skipping gitignore parsing",
-                file=sys.stderr,
+            diagnostic = ScanDiagnostic(
+                code=DiagnosticCode.GITIGNORE_TOO_LARGE,
+                severity="warning",
+                path=".gitignore",
+                line=None,
+                message=(
+                    f".gitignore exceeds {AUX_FILE_SIZE_LIMIT // 1024} KB, "
+                    "skipping gitignore parsing"
+                ),
             )
-            return names
+            return names, diagnostic
         for line in gitignore.read_text(
             encoding="utf-8", errors="replace"
         ).splitlines():
@@ -364,4 +372,4 @@ def _load_gitignore_dirs(root: Path) -> set[str]:
                 names.add(line)
     except OSError:
         pass
-    return names
+    return names, None
