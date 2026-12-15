@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from env_auditor.scanner import FILE_SIZE_LIMIT, scan_directory
+from env_auditor.models import DiagnosticCode
+from env_auditor.scanner import FILE_SIZE_LIMIT, MAX_LINE_LENGTH, scan_directory
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Helpers
@@ -259,6 +260,21 @@ def test_large_file_skipped(tmp_path):
     result = scan_directory(tmp_path)
     assert "HUGE_KEY" not in result.all_keys
     assert len(result.skipped_files) >= 1
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.FILE_TOO_LARGE
+    )
+    assert diagnostic.path == "big.py"
+    assert diagnostic.line is None
+
+
+def test_overlong_line_records_diagnostic(tmp_path):
+    make_file(tmp_path / "app.py", "x" * (MAX_LINE_LENGTH + 1) + "\n")
+    result = scan_directory(tmp_path)
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.LINE_TOO_LONG
+    )
+    assert diagnostic.path == "app.py"
+    assert diagnostic.line == 1
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -323,6 +339,7 @@ def test_unreadable_file_handled_gracefully(tmp_path):
         result = scan_directory(tmp_path)
         assert "LOCKED_KEY" not in result.all_keys
         assert "locked.py" in result.skipped_files
+        assert any(d.code is DiagnosticCode.FILE_UNREADABLE for d in result.diagnostics)
     finally:
         p.chmod(0o644)
 

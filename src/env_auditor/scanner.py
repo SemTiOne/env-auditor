@@ -6,6 +6,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from env_auditor.models import DiagnosticCode, ScanDiagnostic
 from env_auditor.patterns import (
     DOCKERFILE_PATTERN,
     EXTENSION_MAP,
@@ -84,6 +85,7 @@ class ScanResult:
     references: dict[str, list[Occurrence]] = field(default_factory=dict)
     dynamic_refs: list[DynamicRef] = field(default_factory=list)
     skipped_files: list[str] = field(default_factory=list)
+    diagnostics: list[ScanDiagnostic] = field(default_factory=list)
 
     @property
     def all_keys(self) -> frozenset[str]:
@@ -186,12 +188,16 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
 
     if size > FILE_SIZE_LIMIT:
         rel = _rel(filepath, root)
-        print(
-            f"env-auditor: warning: skipping {rel} "
-            f"(size {size} bytes exceeds 1 MB limit)",
-            file=sys.stderr,
-        )
         result.skipped_files.append(rel)
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.FILE_TOO_LARGE,
+                severity="error",
+                path=rel,
+                line=None,
+                message=f"skipping {rel} (size {size} bytes exceeds 1 MB limit)",
+            )
+        )
         return
 
     # Guard: applicable patterns exist for this file type
@@ -204,8 +210,16 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
         content = filepath.read_text(encoding="utf-8", errors="replace")
     except (OSError, PermissionError, UnicodeDecodeError) as exc:
         rel = _rel(filepath, root)
-        print(f"env-auditor: warning: cannot read {rel}: {exc}", file=sys.stderr)
         result.skipped_files.append(rel)
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.FILE_UNREADABLE,
+                severity="error",
+                path=rel,
+                line=None,
+                message=f"cannot read {rel}: {exc}",
+            )
+        )
         return
 
     rel_path = _rel(filepath, root)
@@ -214,6 +228,15 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
     for lineno, line in enumerate(lines, start=1):
         # ReDoS protection: skip pathologically long lines
         if len(line) > MAX_LINE_LENGTH:
+            result.diagnostics.append(
+                ScanDiagnostic(
+                    code=DiagnosticCode.LINE_TOO_LONG,
+                    severity="error",
+                    path=rel_path,
+                    line=lineno,
+                    message=f"line exceeds the {MAX_LINE_LENGTH} character scan limit",
+                )
+            )
             continue
 
         for lang_pattern in patterns:
