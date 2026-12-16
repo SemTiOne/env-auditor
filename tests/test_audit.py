@@ -1,0 +1,201 @@
+from __future__ import annotations
+
+import json
+from dataclasses import FrozenInstanceError
+from pathlib import Path
+
+import pytest
+
+from env_auditor.audit import AuditResult, AuditStatus, evaluate_audit
+from env_auditor.config import EnvAuditorConfig
+from env_auditor.differ import diff_keys
+from env_auditor.models import DiagnosticCode, ScanDiagnostic
+from env_auditor.parser import ParsedEnvFile
+from env_auditor.reporter import render_json, render_text
+from env_auditor.scanner import (
+    DynamicRef,
+    Occurrence,
+    ScanResult,
+    ScanSnapshot,
+)
+
+
+def scan_with(*keys: str, diagnostics: tuple[ScanDiagnostic, ...] = ()) -> ScanResult:
+    scan = ScanResult()
+    for key in keys:
+        scan.references[key] = [Occurrence(file="app.py", line=1)]
+    scan.diagnostics.extend(diagnostics)
+    return scan
+
+
+def env_with(**values: str) -> ParsedEnvFile:
+    return ParsedEnvFile(path=Path(".env.example"), keys_with_values=values)
+
+
+def result_with(status: AuditStatus) -> AuditResult:
+    return AuditResult(
+        diff=diff_keys(frozenset(), frozenset(), frozenset()),
+        scan=ScanSnapshot.from_scan_result(ScanResult()),
+        status=status,
+    )
+
+
+def test_documented_keys_pass():
+    result = evaluate_audit(EnvAuditorConfig(), scan_with("KEY"), env_with(KEY="value"))
+
+    assert result.status is AuditStatus.PASS
+    assert result.exit_code == 0
+    assert result.passed is True
+    assert result.diff.undocumented == frozenset()
+
+
+def test_undocumented_key_fails():
+    result = evaluate_audit(EnvAuditorConfig(), scan_with("MISSING"), env_with())
+
+    assert result.status is AuditStatus.FAIL
+    assert result.exit_code == 1
+    assert result.passed is False
+    assert result.diff.undocumented == frozenset({"MISSING"})
+
+
+def test_strict_turns_stale_into_failure():
+    strict = evaluate_audit(
+        EnvAuditorConfig(strict=True), scan_with(), env_with(STALE="1")
+    )
+    lenient = evaluate_audit(
+        EnvAuditorConfig(strict=False), scan_with(), env_with(STALE="1")
+    )
+
+    assert strict.status is AuditStatus.FAIL
+    assert strict.exit_code == 1
+    assert lenient.status is AuditStatus.PASS
+    assert lenient.exit_code == 0
+
+
+def test_required_missing_fails():
+    cfg = EnvAuditorConfig(required_keys=["REQUIRED"])
+    result = evaluate_audit(cfg, scan_with(), env_with())
+
+    assert result.status is AuditStatus.FAIL
+    assert result.exit_code == 1
+    assert result.diff.required_missing == frozenset({"REQUIRED"})
+
+
+def test_ignore_keys_suppresses_verdict_but_not_diff():
+    cfg = EnvAuditorConfig(ignore_keys=["IGNORED"])
+    result = evaluate_audit(cfg, scan_with("IGNORED"), env_with())
+
+    assert result.exit_code == 0
+    assert result.status is AuditStatus.PASS
+    assert result.ignore_keys == frozenset({"IGNORED"})
+    assert result.diff.undocumented == frozenset({"IGNORED"})
+
+
+def test_missing_values_do_not_fail_by_default():
+    result = evaluate_audit(EnvAuditorConfig(), scan_with("EMPTY"), env_with(EMPTY=""))
+
+    assert result.status is AuditStatus.PASS
+    assert result.diff.missing_values == frozenset({"EMPTY"})
+
+
+def test_ignore_flags_are_carried_on_the_result():
+    cfg = EnvAuditorConfig(ignore_stale=True, ignore_missing=True)
+    result = evaluate_audit(cfg, scan_with(), env_with())
+
+    assert result.ignore_stale is True
+    assert result.ignore_missing is True
+
+
+def test_exit_code_is_derived_from_status():
+    assert result_with(AuditStatus.PASS).exit_code == 0
+    assert result_with(AuditStatus.FAIL).exit_code == 1
+
+
+def test_exit_code_cannot_be_set_independently():
+    with pytest.raises(TypeError):
+        AuditResult(
+            diff=diff_keys(frozenset(), frozenset(), frozenset()),
+            scan=ScanSnapshot.from_scan_result(ScanResult()),
+            status=AuditStatus.PASS,
+            exit_code=1,  # type: ignore[call-arg]
+        )
+
+
+@pytest.mark.parametrize("status", [AuditStatus.PASS, AuditStatus.FAIL])
+def test_text_json_and_exit_code_share_one_verdict(status: AuditStatus):
+    result = result_with(status)
+
+    text = render_text(result, use_color=False)
+    data = json.loads(render_json(result))
+
+    assert f"Result: {status.value.upper()}" in text
+    assert data["result"] == status.value
+    assert result.exit_code == (0 if status is AuditStatus.PASS else 1)
+
+
+def test_scan_diagnostics_stay_on_scan_result():
+    diagnostic = ScanDiagnostic(
+        code=DiagnosticCode.FILE_TOO_LARGE,
+        severity="error",
+        path="big.py",
+        line=None,
+        message="file exceeds the 1 MB scan limit",
+    )
+    result = evaluate_audit(
+        EnvAuditorConfig(), scan_with(diagnostics=(diagnostic,)), env_with()
+    )
+
+    assert result.scan.diagnostics == (diagnostic,)
+
+
+def test_audit_result_snapshots_scan_data():
+    diagnostic = ScanDiagnostic(
+        code=DiagnosticCode.FILE_TOO_LARGE,
+        severity="error",
+        path="big.py",
+        line=None,
+        message="file exceeds the 1 MB scan limit",
+    )
+    scan = scan_with("KEY", diagnostics=(diagnostic,))
+    scan.dynamic_refs.append(DynamicRef(file="app.py", line=2, raw="env[key]"))
+    scan.skipped_files.append("big.py")
+    result = evaluate_audit(EnvAuditorConfig(), scan, env_with(KEY="value"))
+
+    scan.references["KEY"].append(Occurrence(file="other.py", line=9))
+    scan.references["LATE"] = [Occurrence(file="other.py", line=10)]
+    scan.dynamic_refs.clear()
+    scan.skipped_files.clear()
+    scan.diagnostics.clear()
+
+    assert result.scan.references == {"KEY": (Occurrence(file="app.py", line=1),)}
+    assert result.scan.all_keys == frozenset({"KEY"})
+    assert len(result.scan.dynamic_refs) == 1
+    assert result.scan.skipped_files == ("big.py",)
+    assert result.scan.diagnostics == (diagnostic,)
+
+
+def test_audit_result_scan_snapshot_is_immutable():
+    diagnostic = ScanDiagnostic(
+        code=DiagnosticCode.FILE_TOO_LARGE,
+        severity="error",
+        path="big.py",
+        line=None,
+        message="file exceeds the 1 MB scan limit",
+    )
+    scan = scan_with("KEY", diagnostics=(diagnostic,))
+    scan.dynamic_refs.append(DynamicRef(file="app.py", line=2, raw="env[key]"))
+    scan.skipped_files.append("big.py")
+    result = evaluate_audit(EnvAuditorConfig(), scan, env_with(KEY="value"))
+
+    with pytest.raises(FrozenInstanceError):
+        result.status = AuditStatus.FAIL  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        result.scan.references["NEW"] = ()  # type: ignore[index]
+    with pytest.raises(FrozenInstanceError):
+        result.scan.references["KEY"][0].line = 3  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        result.scan.dynamic_refs[0].raw = "changed"  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        result.scan.skipped_files.append("other.py")  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        result.scan.diagnostics.append(diagnostic)  # type: ignore[attr-defined]

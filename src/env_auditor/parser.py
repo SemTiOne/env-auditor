@@ -130,11 +130,10 @@ def parse_env_files(paths: list[Path]) -> ParsedEnvFile:
 
 def _strip_quotes(value: str) -> str:
     """Remove matching surrounding single or double quotes from *value*."""
-    if len(value) >= 2:
-        if (value[0] == '"' and value[-1] == '"') or (
-            value[0] == "'" and value[-1] == "'"
-        ):
-            return value[1:-1]
+    if len(value) >= 2 and (
+        (value[0] == '"' and value[-1] == '"') or (value[0] == "'" and value[-1] == "'")
+    ):
+        return value[1:-1]
     return value
 
 
@@ -143,7 +142,7 @@ def _strip_inline_comment(value: str) -> str:
 
     Quoted values are returned unchanged — the caller strips quotes first.
     """
-    if value.startswith('"') or value.startswith("'"):
+    if value.startswith(('"', "'")):
         return value
     if " #" in value:
         return value[: value.index(" #")].rstrip()

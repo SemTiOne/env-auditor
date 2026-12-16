@@ -174,7 +174,7 @@ For monorepos, run per-service:
 ## Security
 
 - Symlinks are never followed
-- Files over 1 MB are skipped (with a warning)
+- Supported source files over 1 MB are skipped (with a warning); unsupported file types are ignored before the size check
 - Lines over 2000 characters are skipped (ReDoS protection)
 - `--exclude` paths are validated to be within the scan root; path traversal rejected
 - Actual `.env` values are never stored, logged, or printed; only key names

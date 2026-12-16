@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from env_auditor import __version__
+from env_auditor.audit import evaluate_audit
 from env_auditor.colors import supports_color
 from env_auditor.config import (
     EnvAuditorConfig,
@@ -14,7 +15,7 @@ from env_auditor.config import (
     load_config_from_file,
     merge_cli_into_config,
 )
-from env_auditor.differ import DiffResult, diff_keys
+from env_auditor.models import DiagnosticCode
 from env_auditor.parser import parse_env_files
 from env_auditor.reporter import render_json, render_text
 from env_auditor.scanner import scan_directory
@@ -291,62 +292,24 @@ def _run_audit(
         extra_exclude = _resolve_exclude_dirs(cfg.exclude_dirs, scan_root)
 
     scan_result = scan_directory(scan_root, extra_exclude=extra_exclude or None)
+    for diagnostic in scan_result.diagnostics:
+        if diagnostic.code in (
+            DiagnosticCode.FILE_TOO_LARGE,
+            DiagnosticCode.FILE_UNREADABLE,
+            DiagnosticCode.GITIGNORE_TOO_LARGE,
+        ):
+            print(f"env-auditor: warning: {diagnostic.message}", file=sys.stderr)
+
     parsed_env = parse_env_files(env_paths)
-    diff = diff_keys(
-        code_keys=scan_result.all_keys,
-        documented_keys=parsed_env.all_keys,
-        empty_keys=parsed_env.empty_keys,
-    )
-
-    ignore_keys: set[str] = set(cfg.ignore_keys) if cfg.ignore_keys else set()
-
-    if cfg.required_keys:
-        effective_required = frozenset(cfg.required_keys) - ignore_keys
-        required_missing = effective_required - parsed_env.all_keys
-        if required_missing:
-            diff = DiffResult(
-                undocumented=diff.undocumented,
-                stale=diff.stale,
-                missing_values=diff.missing_values,
-                required_missing=required_missing,
-            )
-
-    # Single source of truth for pass/fail, computed once and shared by both
-    # the exit code and the rendered output, previously the renderers
-    # recomputed their own (incomplete) "passed" flag that ignored --strict
-    # entirely, so a stale-only failure under --strict would print
-    # "Result: PASS" while the process still exited 1.
-    effective_undoc = diff.undocumented - ignore_keys
-    effective_stale = diff.stale - ignore_keys
-    if effective_undoc or diff.required_missing or cfg.strict and effective_stale:
-        exit_code = 1
-    else:
-        exit_code = 0
-    passed = exit_code == 0
+    result = evaluate_audit(cfg, scan_result, parsed_env)
 
     fmt = cfg.output_format or "text"
-
     if fmt == "json":
-        output = render_json(
-            diff,
-            scan_result,
-            passed=passed,
-            ignore_stale=cfg.ignore_stale,
-            ignore_missing=cfg.ignore_missing,
-            ignore_keys=ignore_keys,
-        )
+        output = render_json(result)
     else:
-        output = render_text(
-            diff,
-            scan_result,
-            passed=passed,
-            use_color=use_color,
-            ignore_stale=cfg.ignore_stale,
-            ignore_missing=cfg.ignore_missing,
-            ignore_keys=ignore_keys,
-        )
+        output = render_text(result, use_color=use_color)
 
-    return exit_code, output
+    return result.exit_code, output
 
 
 # ──────────────────────────────────────────────────────────────────────────────

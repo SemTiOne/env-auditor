@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import os
 import re
-import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
+from env_auditor.models import DiagnosticCode, ScanDiagnostic
 from env_auditor.patterns import (
     DOCKERFILE_PATTERN,
     EXTENSION_MAP,
@@ -59,7 +61,7 @@ DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
 )
 
 
-@dataclass
+@dataclass(frozen=True)
 class Occurrence:
     """A single location where an env var was referenced."""
 
@@ -67,7 +69,7 @@ class Occurrence:
     line: int
 
 
-@dataclass
+@dataclass(frozen=True)
 class DynamicRef:
     """A dynamic env var reference that cannot be statically audited."""
 
@@ -84,11 +86,40 @@ class ScanResult:
     references: dict[str, list[Occurrence]] = field(default_factory=dict)
     dynamic_refs: list[DynamicRef] = field(default_factory=list)
     skipped_files: list[str] = field(default_factory=list)
+    diagnostics: list[ScanDiagnostic] = field(default_factory=list)
 
     @property
     def all_keys(self) -> frozenset[str]:
         """All env var names found in source code."""
         return frozenset(self.references.keys())
+
+
+@dataclass(frozen=True)
+class ScanSnapshot:
+    """Immutable copy of scan data captured at evaluation time."""
+
+    references: Mapping[str, tuple[Occurrence, ...]]
+    dynamic_refs: tuple[DynamicRef, ...]
+    skipped_files: tuple[str, ...]
+    diagnostics: tuple[ScanDiagnostic, ...]
+
+    @classmethod
+    def from_scan_result(cls, scan: ScanResult) -> ScanSnapshot:
+        return cls(
+            references=MappingProxyType(
+                {
+                    key: tuple(occurrences)
+                    for key, occurrences in scan.references.items()
+                }
+            ),
+            dynamic_refs=tuple(scan.dynamic_refs),
+            skipped_files=tuple(scan.skipped_files),
+            diagnostics=tuple(scan.diagnostics),
+        )
+
+    @property
+    def all_keys(self) -> frozenset[str]:
+        return frozenset(self.references)
 
 
 def sanitize_raw(text: str) -> str:
@@ -114,8 +145,9 @@ def scan_directory(
 
     Security guarantees:
     - Symlinks are never followed (followlinks=False).
-    - Files over 1 MB are skipped with a warning to stderr.
-    - Lines over 2000 characters are skipped (ReDoS protection).
+    - Unsupported file types are ignored before any size or read check.
+    - Files over 1 MB are skipped and recorded as FILE_TOO_LARGE diagnostics.
+    - Lines over 2000 characters are skipped and recorded as LINE_TOO_LONG.
     - No file is imported, eval'd, or executed; all reading is raw text.
     - Dynamic reference raw content is sanitized before storage (ANSI injection).
     - Occurrences per key are capped to prevent unbounded memory use.
@@ -126,7 +158,9 @@ def scan_directory(
         extra_exclude: Additional resolved absolute paths to exclude.
 
     Returns:
-        ScanResult containing all references and dynamic refs found.
+        ScanResult containing references, dynamic refs, and diagnostics for
+        anything the scanner could not inspect. Rendering those diagnostics
+        to the user is the CLI's responsibility.
     """
     excluded_names: set[str] = set(DEFAULT_SKIP_DIRS)
     excluded_abs: set[Path] = set()
@@ -139,9 +173,12 @@ def scan_directory(
             # --exclude src/vendor would also exclude root/vendor, lib/vendor).
             excluded_abs.add(excl)
 
-    excluded_names.update(_load_gitignore_dirs(root))
+    gitignore_dirs, gitignore_diagnostic = _load_gitignore_dirs(root)
+    excluded_names.update(gitignore_dirs)
 
     result = ScanResult()
+    if gitignore_diagnostic is not None:
+        result.diagnostics.append(gitignore_diagnostic)
 
     for dirpath_str, dirnames, filenames in os.walk(str(root), followlinks=False):
         dirpath = Path(dirpath_str)
@@ -178,6 +215,11 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
         root: Scan root, used to compute relative paths for reporting.
         result: Mutable scan result to accumulate into.
     """
+    # Guard: applicable patterns exist for this file type
+    patterns = _get_patterns(filepath)
+    if not patterns:
+        return
+
     # Guard: file size
     try:
         size = filepath.stat().st_size
@@ -186,17 +228,16 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
 
     if size > FILE_SIZE_LIMIT:
         rel = _rel(filepath, root)
-        print(
-            f"env-auditor: warning: skipping {rel} "
-            f"(size {size} bytes exceeds 1 MB limit)",
-            file=sys.stderr,
-        )
         result.skipped_files.append(rel)
-        return
-
-    # Guard: applicable patterns exist for this file type
-    patterns = _get_patterns(filepath)
-    if not patterns:
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.FILE_TOO_LARGE,
+                severity="error",
+                path=rel,
+                line=None,
+                message=f"skipping {rel} (size {size} bytes exceeds 1 MB limit)",
+            )
+        )
         return
 
     # Guard: readable
@@ -204,8 +245,16 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
         content = filepath.read_text(encoding="utf-8", errors="replace")
     except (OSError, PermissionError, UnicodeDecodeError) as exc:
         rel = _rel(filepath, root)
-        print(f"env-auditor: warning: cannot read {rel}: {exc}", file=sys.stderr)
         result.skipped_files.append(rel)
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.FILE_UNREADABLE,
+                severity="error",
+                path=rel,
+                line=None,
+                message=f"cannot read {rel}: {exc}",
+            )
+        )
         return
 
     rel_path = _rel(filepath, root)
@@ -214,6 +263,15 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
     for lineno, line in enumerate(lines, start=1):
         # ReDoS protection: skip pathologically long lines
         if len(line) > MAX_LINE_LENGTH:
+            result.diagnostics.append(
+                ScanDiagnostic(
+                    code=DiagnosticCode.LINE_TOO_LONG,
+                    severity="error",
+                    path=rel_path,
+                    line=lineno,
+                    message=f"line exceeds the {MAX_LINE_LENGTH} character scan limit",
+                )
+            )
             continue
 
         for lang_pattern in patterns:
@@ -273,7 +331,7 @@ def _is_symlink(path: Path) -> bool:
         return False
 
 
-def _load_gitignore_dirs(root: Path) -> set[str]:
+def _load_gitignore_dirs(root: Path) -> tuple[set[str], ScanDiagnostic | None]:
     """Parse top-level .gitignore and return simple directory names to skip.
 
     Best-effort only — handles bare directory names, not globs or negations.
@@ -283,29 +341,35 @@ def _load_gitignore_dirs(root: Path) -> set[str]:
         root: Project root containing the .gitignore file.
 
     Returns:
-        Set of simple directory name strings.
+        Set of simple directory name strings and an optional diagnostic when
+        the .gitignore file is too large to inspect.
     """
     gitignore = root / ".gitignore"
     names: set[str] = set()
     if not gitignore.is_file():
-        return names
+        return names, None
     try:
         if gitignore.stat().st_size > AUX_FILE_SIZE_LIMIT:
-            print(
-                f"env-auditor: warning: .gitignore exceeds "
-                f"{AUX_FILE_SIZE_LIMIT // 1024} KB, skipping gitignore parsing",
-                file=sys.stderr,
+            diagnostic = ScanDiagnostic(
+                code=DiagnosticCode.GITIGNORE_TOO_LARGE,
+                severity="warning",
+                path=".gitignore",
+                line=None,
+                message=(
+                    f".gitignore exceeds {AUX_FILE_SIZE_LIMIT // 1024} KB, "
+                    "skipping gitignore parsing"
+                ),
             )
-            return names
+            return names, diagnostic
         for line in gitignore.read_text(
             encoding="utf-8", errors="replace"
         ).splitlines():
             line = line.strip()
-            if not line or line.startswith("#") or line.startswith("!"):
+            if not line or line.startswith(("#", "!")):
                 continue
             line = line.rstrip("/")
             if "/" not in line and "*" not in line:
                 names.add(line)
     except OSError:
         pass
-    return names
+    return names, None

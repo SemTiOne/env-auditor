@@ -91,37 +91,43 @@ def test_returns_frozensets():
 def test_ignore_keys_removes_from_undocumented():
     import json
 
+    from env_auditor.audit import AuditResult, AuditStatus
     from env_auditor.differ import diff_keys
     from env_auditor.reporter import render_json, render_text
-    from env_auditor.scanner import ScanResult
+    from env_auditor.scanner import ScanResult, ScanSnapshot
 
-    code = frozenset({"FOO", "IGNORED"})
-    documented = frozenset({"FOO"})
-    diff = diff_keys(code, documented, frozenset())
-    scan = ScanResult()
-
-    text = render_text(
-        diff, scan, passed=True, use_color=False, ignore_keys={"IGNORED"}
+    diff = diff_keys(frozenset({"FOO", "IGNORED"}), frozenset({"FOO"}), frozenset())
+    result = AuditResult(
+        diff=diff,
+        scan=ScanSnapshot.from_scan_result(ScanResult()),
+        status=AuditStatus.PASS,
+        ignore_keys=frozenset({"IGNORED"}),
     )
+
+    text = render_text(result, use_color=False)
     assert "IGNORED" not in text
     assert "No undocumented" in text
 
-    data = json.loads(render_json(diff, scan, passed=True, ignore_keys={"IGNORED"}))
+    data = json.loads(render_json(result))
     assert data["result"] == "pass"
     assert all(item["key"] != "IGNORED" for item in data["undocumented"])
 
 
 def test_ignore_keys_removes_from_stale():
+    from env_auditor.audit import AuditResult, AuditStatus
     from env_auditor.differ import diff_keys
     from env_auditor.reporter import render_text
-    from env_auditor.scanner import ScanResult
+    from env_auditor.scanner import ScanResult, ScanSnapshot
 
-    code = frozenset({"FOO"})
-    documented = frozenset({"FOO", "STALE_BUT_IGNORED"})
-    diff = diff_keys(code, documented, frozenset())
-    scan = ScanResult()
-
-    text = render_text(
-        diff, scan, passed=True, use_color=False, ignore_keys={"STALE_BUT_IGNORED"}
+    diff = diff_keys(
+        frozenset({"FOO"}), frozenset({"FOO", "STALE_BUT_IGNORED"}), frozenset()
     )
+    result = AuditResult(
+        diff=diff,
+        scan=ScanSnapshot.from_scan_result(ScanResult()),
+        status=AuditStatus.PASS,
+        ignore_keys=frozenset({"STALE_BUT_IGNORED"}),
+    )
+
+    text = render_text(result, use_color=False)
     assert "STALE_BUT_IGNORED" not in text
