@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Fixed
+- The 1 MB file-size limit now applies only to supported source files. Unsupported files such as images, archives, and lockfiles are ignored before the size check and no longer produce a misleading size warning.
+
 ## [0.2.0] - 2026-07-15
 
 > Note: versions 0.1.1–0.1.4 shipped (see pyproject.toml) without corresponding

@@ -4,7 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from env_auditor.scanner import FILE_SIZE_LIMIT, scan_directory
+from env_auditor.models import DiagnosticCode
+from env_auditor.scanner import (
+    AUX_FILE_SIZE_LIMIT,
+    FILE_SIZE_LIMIT,
+    MAX_LINE_LENGTH,
+    scan_directory,
+)
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Helpers
@@ -222,6 +228,38 @@ def test_git_dir_excluded(tmp_path):
     assert "GIT_SECRET" not in result.all_keys
 
 
+def test_gitignore_simple_dirs_excluded(tmp_path):
+    make_file(
+        tmp_path / ".gitignore",
+        "# comment\n\n!keep\nignored_dir/\ndocs/guide\n*.log\n",
+    )
+    make_file(tmp_path / "ignored_dir" / "app.py", 'os.environ["IGNORED_DIR_KEY"]\n')
+    make_file(
+        tmp_path / "docs" / "guide" / "app.py", 'os.environ["NESTED_GUIDE_KEY"]\n'
+    )
+    make_file(tmp_path / "app.py", 'os.environ["VISIBLE_KEY"]\n')
+
+    result = scan_directory(tmp_path)
+
+    assert result.all_keys == frozenset({"VISIBLE_KEY", "NESTED_GUIDE_KEY"})
+
+
+def test_oversized_gitignore_records_diagnostic(tmp_path, capsys):
+    (tmp_path / ".gitignore").write_bytes(b"x" * (AUX_FILE_SIZE_LIMIT + 1))
+    make_file(tmp_path / "ignored_dir" / "app.py", 'os.environ["IGNORED_KEY"]\n')
+
+    result = scan_directory(tmp_path)
+
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.GITIGNORE_TOO_LARGE
+    )
+    assert diagnostic.severity == "warning"
+    assert diagnostic.path == ".gitignore"
+    assert diagnostic.line is None
+    assert "IGNORED_KEY" in result.all_keys
+    assert capsys.readouterr().err == ""
+
+
 def test_extra_exclude_dir(tmp_path):
     make_file(tmp_path / "vendor" / "lib.py", 'os.environ["VENDOR_KEY"]\n')
     make_file(tmp_path / "src" / "app.py", 'os.environ["APP_KEY"]\n')
@@ -259,6 +297,31 @@ def test_large_file_skipped(tmp_path):
     result = scan_directory(tmp_path)
     assert "HUGE_KEY" not in result.all_keys
     assert len(result.skipped_files) >= 1
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.FILE_TOO_LARGE
+    )
+    assert diagnostic.path == "big.py"
+    assert diagnostic.line is None
+
+
+def test_oversized_unsupported_file_is_not_a_diagnostic(tmp_path):
+    big = tmp_path / "image.png"
+    big.write_bytes(b"x" * (FILE_SIZE_LIMIT + 1))
+
+    result = scan_directory(tmp_path)
+
+    assert result.diagnostics == []
+    assert result.skipped_files == []
+
+
+def test_overlong_line_records_diagnostic(tmp_path):
+    make_file(tmp_path / "app.py", "x" * (MAX_LINE_LENGTH + 1) + "\n")
+    result = scan_directory(tmp_path)
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.LINE_TOO_LONG
+    )
+    assert diagnostic.path == "app.py"
+    assert diagnostic.line == 1
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -323,6 +386,7 @@ def test_unreadable_file_handled_gracefully(tmp_path):
         result = scan_directory(tmp_path)
         assert "LOCKED_KEY" not in result.all_keys
         assert "locked.py" in result.skipped_files
+        assert any(d.code is DiagnosticCode.FILE_UNREADABLE for d in result.diagnostics)
     finally:
         p.chmod(0o644)
 

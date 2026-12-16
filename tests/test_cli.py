@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from env_auditor.cli import main
+from env_auditor.scanner import AUX_FILE_SIZE_LIMIT, FILE_SIZE_LIMIT, MAX_LINE_LENGTH
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Helpers
@@ -64,6 +65,78 @@ def test_exit_2_on_invalid_path(tmp_path):
     with pytest.raises(SystemExit) as exc:
         main([str(tmp_path / "not_a_dir.txt")])
     assert exc.value.code == 2
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Diagnostics warnings
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_warns_on_file_too_large(tmp_path, capsys):
+    make_project(
+        tmp_path,
+        code='import os\nurl = os.environ["BIG_KEY"]\n',
+        env_content="BIG_KEY=1\n",
+    )
+    (tmp_path / "big.py").write_bytes(b"x" * (FILE_SIZE_LIMIT + 1))
+
+    with pytest.raises(SystemExit) as exc:
+        main([str(tmp_path), "--env", str(tmp_path / ".env.example")])
+
+    captured = capsys.readouterr()
+    assert "exceeds 1 MB limit" in captured.err
+    assert "big.py" in captured.err
+    assert exc.value.code == 0
+
+
+def test_warns_on_unreadable_file(tmp_path, capsys, monkeypatch):
+    make_project(tmp_path, code="", env_content="")
+    locked = tmp_path / "locked.py"
+    locked.write_text('os.environ["LOCKED_KEY"]\n', encoding="utf-8")
+
+    original_read_text = Path.read_text
+
+    def raise_oserror(self, *args, **kwargs):
+        if self == locked:
+            raise OSError("access denied")
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", raise_oserror)
+
+    with pytest.raises(SystemExit) as exc:
+        main([str(tmp_path), "--env", str(tmp_path / ".env.example")])
+
+    captured = capsys.readouterr()
+    assert "cannot read" in captured.err
+    assert "locked.py" in captured.err
+    assert exc.value.code == 0
+
+
+def test_overlong_line_does_not_print_warning(tmp_path, capsys):
+    make_project(tmp_path, code="", env_content="")
+    (tmp_path / "long.py").write_text(
+        "x" * (MAX_LINE_LENGTH + 1) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        main([str(tmp_path), "--env", str(tmp_path / ".env.example")])
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "PASS" in captured.out
+    assert exc.value.code == 0
+
+
+def test_warns_on_oversized_gitignore(tmp_path, capsys):
+    make_project(tmp_path, code="", env_content="")
+    (tmp_path / ".gitignore").write_bytes(b"x" * (AUX_FILE_SIZE_LIMIT + 1))
+
+    with pytest.raises(SystemExit) as exc:
+        main([str(tmp_path), "--env", str(tmp_path / ".env.example")])
+
+    captured = capsys.readouterr()
+    assert ".gitignore exceeds 512 KB" in captured.err
+    assert exc.value.code == 0
 
 
 # ──────────────────────────────────────────────────────────────────────────────

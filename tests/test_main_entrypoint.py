@@ -47,6 +47,7 @@ def test_python_dash_m_env_auditor_runs(tmp_path: Path) -> None:
     result = subprocess.run(
         [sys.executable, "-m", "env_auditor", str(tmp_path)],
         capture_output=True,
+        check=False,
         text=True,
         encoding="utf-8",
         timeout=30,
@@ -77,6 +78,7 @@ def test_cli_survives_non_utf8_stdout_encoding(tmp_path: Path) -> None:
     result = subprocess.run(
         [sys.executable, "-m", "env_auditor", str(tmp_path)],
         capture_output=True,
+        check=False,
         text=True,
         encoding="utf-8",
         timeout=30,

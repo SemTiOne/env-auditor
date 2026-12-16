@@ -3,35 +3,19 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from env_auditor.audit import AuditResult
 from env_auditor.colors import get_colors
-from env_auditor.differ import DiffResult
-from env_auditor.scanner import ScanResult
 
 
-def render_text(
-    diff: DiffResult,
-    scan: ScanResult,
-    *,
-    passed: bool,
-    use_color: bool = True,
-    ignore_stale: bool = False,
-    ignore_missing: bool = False,
-    ignore_keys: set[str] | None = None,
-) -> str:
-    """Render a human-readable audit report.
-
-    Args:
-        passed: The final pass/fail verdict, computed by the caller (which
-            has access to --strict and all effective-set logic). This is
-            passed in rather than recomputed here so the displayed
-            "Result: PASS/FAIL" can never disagree with the process's
-            actual exit code. Previously this function computed its own
-            (incomplete) notion of "passed" that ignored --strict entirely,
-            so a stale-only failure under --strict displayed "Result: PASS"
-            while the process exited 1.
-    """
+def render_text(result: AuditResult, *, use_color: bool = True) -> str:
+    """Render a human-readable audit report."""
     c = get_colors(use_color)
-    ignore_keys = ignore_keys or set()
+    diff = result.diff
+    scan = result.scan
+    passed = result.passed
+    ignore_stale = result.ignore_stale
+    ignore_missing = result.ignore_missing
+    ignore_keys = set(result.ignore_keys)
     lines: list[str] = []
     sep = "─" * 42
 
@@ -117,22 +101,14 @@ def render_text(
     return "\n".join(lines)
 
 
-def render_json(
-    diff: DiffResult,
-    scan: ScanResult,
-    *,
-    passed: bool,
-    ignore_stale: bool = False,
-    ignore_missing: bool = False,
-    ignore_keys: set[str] | None = None,
-) -> str:
-    """Render a machine-readable JSON audit report.
-
-    Args:
-        passed: See render_text, the caller-computed pass/fail verdict,
-            kept as the single source of truth shared with the exit code.
-    """
-    ignore_keys = ignore_keys or set()
+def render_json(result: AuditResult) -> str:
+    """Render a machine-readable JSON audit report."""
+    diff = result.diff
+    scan = result.scan
+    passed = result.passed
+    ignore_stale = result.ignore_stale
+    ignore_missing = result.ignore_missing
+    ignore_keys = set(result.ignore_keys)
     undoc = sorted(diff.undocumented - ignore_keys)
     req_missing = sorted(diff.required_missing)
 
