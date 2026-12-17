@@ -170,9 +170,17 @@ def test_scan_completeness_is_derived_from_diagnostic_severity():
         path=".gitignore",
     )
 
-    assert scan_with().incomplete is False
-    assert scan_with(diagnostics=(diagnostic_with(),)).incomplete is True
-    assert scan_with(diagnostics=(warning,)).incomplete is False
+    assert ScanSnapshot.from_scan_result(scan_with()).incomplete is False
+    assert (
+        ScanSnapshot.from_scan_result(
+            scan_with(diagnostics=(diagnostic_with(),))
+        ).incomplete
+        is True
+    )
+    assert (
+        ScanSnapshot.from_scan_result(scan_with(diagnostics=(warning,))).incomplete
+        is False
+    )
 
 
 def test_error_diagnostic_makes_scan_incomplete():
@@ -315,6 +323,11 @@ def test_audit_result_snapshots_scan_data():
     scan = scan_with("KEY", diagnostics=(diagnostic,))
     scan.dynamic_refs.append(DynamicRef(file="app.py", line=2, raw="env[key]"))
     scan.skipped_files.append("big.py")
+    scan.files_encountered = 4
+    scan.supported_files_inspected = 1
+    scan.supported_files_skipped = 1
+    scan.symlinks_ignored = 1
+    scan.unsupported_files = 1
     result = evaluate_audit(EnvAuditorConfig(), scan, env_with(KEY="value"))
 
     scan.references["KEY"].append(Occurrence(file="other.py", line=9))
@@ -322,12 +335,22 @@ def test_audit_result_snapshots_scan_data():
     scan.dynamic_refs.clear()
     scan.skipped_files.clear()
     scan.diagnostics.clear()
+    scan.files_encountered = 0
+    scan.supported_files_inspected = 0
+    scan.supported_files_skipped = 0
+    scan.symlinks_ignored = 0
+    scan.unsupported_files = 0
 
     assert result.scan.references == {"KEY": (Occurrence(file="app.py", line=1),)}
     assert result.scan.all_keys == frozenset({"KEY"})
     assert len(result.scan.dynamic_refs) == 1
     assert result.scan.skipped_files == ("big.py",)
     assert result.scan.diagnostics == (diagnostic,)
+    assert result.scan.files_encountered == 4
+    assert result.scan.supported_files_inspected == 1
+    assert result.scan.supported_files_skipped == 1
+    assert result.scan.symlinks_ignored == 1
+    assert result.scan.unsupported_files == 1
 
 
 def test_audit_result_scan_snapshot_is_immutable():

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -87,15 +88,16 @@ class ScanResult:
     dynamic_refs: list[DynamicRef] = field(default_factory=list)
     skipped_files: list[str] = field(default_factory=list)
     diagnostics: list[ScanDiagnostic] = field(default_factory=list)
+    files_encountered: int = 0
+    supported_files_inspected: int = 0
+    supported_files_skipped: int = 0
+    symlinks_ignored: int = 0
+    unsupported_files: int = 0
 
     @property
     def all_keys(self) -> frozenset[str]:
         """All env var names found in source code."""
         return frozenset(self.references.keys())
-
-    @property
-    def incomplete(self) -> bool:
-        return any(d.severity == "error" for d in self.diagnostics)
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,11 @@ class ScanSnapshot:
     dynamic_refs: tuple[DynamicRef, ...]
     skipped_files: tuple[str, ...]
     diagnostics: tuple[ScanDiagnostic, ...]
+    files_encountered: int
+    supported_files_inspected: int
+    supported_files_skipped: int
+    symlinks_ignored: int
+    unsupported_files: int
 
     @classmethod
     def from_scan_result(cls, scan: ScanResult) -> ScanSnapshot:
@@ -119,6 +126,11 @@ class ScanSnapshot:
             dynamic_refs=tuple(scan.dynamic_refs),
             skipped_files=tuple(scan.skipped_files),
             diagnostics=tuple(scan.diagnostics),
+            files_encountered=scan.files_encountered,
+            supported_files_inspected=scan.supported_files_inspected,
+            supported_files_skipped=scan.supported_files_skipped,
+            symlinks_ignored=scan.symlinks_ignored,
+            unsupported_files=scan.unsupported_files,
         )
 
     @property
@@ -183,10 +195,37 @@ def scan_directory(
             # --exclude src/vendor would also exclude root/vendor, lib/vendor).
             excluded_abs.add(excl)
 
+    result = ScanResult()
+
+    try:
+        root_mode = root.stat().st_mode
+    except OSError as exc:
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.INPUT_PATH_INVALID,
+                severity="error",
+                path=".",
+                line=None,
+                message=f"cannot access input path: {_error_reason(exc)}",
+            )
+        )
+        return result
+
+    if not stat.S_ISDIR(root_mode):
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.INPUT_PATH_INVALID,
+                severity="error",
+                path=".",
+                line=None,
+                message="input path is not a directory",
+            )
+        )
+        return result
+
     gitignore_dirs, gitignore_diagnostic = _load_gitignore_dirs(root)
     excluded_names.update(gitignore_dirs)
 
-    result = ScanResult()
     if gitignore_diagnostic is not None:
         result.diagnostics.append(gitignore_diagnostic)
 
@@ -211,20 +250,26 @@ def scan_directory(
     ):
         dirpath = Path(dirpath_str)
 
-        # Prune excluded directories in-place so os.walk doesn't descend
-        dirnames[:] = sorted(
-            d
-            for d in dirnames
-            if d not in excluded_names
-            and not _is_symlink(dirpath / d)
-            and (dirpath / d) not in excluded_abs
-        )
+        # Prune excluded and symlinked directories in-place so os.walk doesn't
+        # descend into them.
+        kept_dirnames: list[str] = []
+        for dirname in sorted(dirnames):
+            candidate = dirpath / dirname
+            if dirname in excluded_names or candidate in excluded_abs:
+                continue
+            if _is_symlink(candidate):
+                result.symlinks_ignored += 1
+                continue
+            kept_dirnames.append(dirname)
+        dirnames[:] = kept_dirnames
 
         for filename in sorted(filenames):
             filepath = dirpath / filename
+            result.files_encountered += 1
 
             # Never follow symlinks
             if _is_symlink(filepath):
+                result.symlinks_ignored += 1
                 continue
 
             _scan_file(filepath, root, result)
@@ -246,6 +291,7 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
     # Guard: applicable patterns exist for this file type
     patterns = _get_patterns(filepath)
     if not patterns:
+        result.unsupported_files += 1
         return
 
     rel = _rel(filepath, root)
@@ -254,6 +300,7 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
     try:
         size = filepath.stat().st_size
     except OSError as exc:
+        result.supported_files_skipped += 1
         result.skipped_files.append(rel)
         result.diagnostics.append(
             ScanDiagnostic(
@@ -267,6 +314,7 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
         return
 
     if size > FILE_SIZE_LIMIT:
+        result.supported_files_skipped += 1
         result.skipped_files.append(rel)
         result.diagnostics.append(
             ScanDiagnostic(
@@ -283,6 +331,7 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
     try:
         content = filepath.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
+        result.supported_files_skipped += 1
         result.skipped_files.append(rel)
         result.diagnostics.append(
             ScanDiagnostic(
@@ -295,6 +344,7 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
         )
         return
     except OSError as exc:
+        result.supported_files_skipped += 1
         result.skipped_files.append(rel)
         result.diagnostics.append(
             ScanDiagnostic(
@@ -307,6 +357,7 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
         )
         return
 
+    result.supported_files_inspected += 1
     lines = content.splitlines()
 
     for lineno, line in enumerate(lines, start=1):

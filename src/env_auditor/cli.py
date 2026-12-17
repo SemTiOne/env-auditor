@@ -118,7 +118,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _resolve_scan_root(raw_path: str) -> Path:
-    """Resolve and validate the scan root directory.
+    """Resolve the scan root directory.
+
+    Missing, non-directory, and inaccessible roots are reported by the scanner
+    as structured ``INPUT_PATH_INVALID`` diagnostics so the audit ends with
+    ``INCOMPLETE`` and exit code 2.
 
     Args:
         raw_path: Raw path string from CLI argument.
@@ -127,7 +131,7 @@ def _resolve_scan_root(raw_path: str) -> Path:
         Resolved absolute Path.
 
     Raises:
-        SystemExit(2): If the path does not exist or is not a directory.
+        SystemExit(2): If the path itself cannot be resolved.
     """
     resolved: Path | None = None
     try:
@@ -140,10 +144,6 @@ def _resolve_scan_root(raw_path: str) -> Path:
     if resolved is None:  # pragma: no cover
         _die(f"Could not resolve path '{raw_path}'")
 
-    if not resolved.exists():
-        _die(f"Path does not exist: {resolved}")
-    if not resolved.is_dir():
-        _die(f"Path is not a directory: {resolved}")
     return resolved
 
 
@@ -292,7 +292,10 @@ def _run_audit(
 
     scan_result = scan_directory(scan_root, extra_exclude=extra_exclude or None)
     for diagnostic in scan_result.diagnostics:
-        print(f"env-auditor: warning: {diagnostic.message}", file=sys.stderr)
+        print(
+            f"env-auditor: {diagnostic.severity}: {diagnostic.message}",
+            file=sys.stderr,
+        )
 
     parsed_env = parse_env_files(env_paths)
     result = evaluate_audit(cfg, scan_result, parsed_env)

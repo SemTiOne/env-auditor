@@ -318,6 +318,123 @@ def test_large_file_skipped(tmp_path):
     assert diagnostic.line is None
 
 
+def test_unsupported_extension_is_not_a_diagnostic(tmp_path):
+    make_file(tmp_path / "app.py", 'os.environ["VISIBLE_KEY"]\n')
+    make_file(tmp_path / "notes.xyz", 'os.environ["IGNORED_KEY"]\n')
+
+    result = scan_directory(tmp_path)
+
+    assert result.diagnostics == []
+    assert result.skipped_files == []
+    assert result.files_encountered == 2
+    assert result.supported_files_inspected == 1
+    assert result.supported_files_skipped == 0
+    assert result.symlinks_ignored == 0
+    assert result.unsupported_files == 1
+
+
+def test_scan_counts_distinguish_supported_and_skipped_files(tmp_path):
+    make_file(tmp_path / "app.py", 'os.environ["VISIBLE_KEY"]\n')
+    big = tmp_path / "big.py"
+    big.write_bytes(b"x" * (FILE_SIZE_LIMIT + 1))
+    make_file(tmp_path / "notes.xyz", 'os.environ["IGNORED_KEY"]\n')
+
+    result = scan_directory(tmp_path)
+
+    assert result.files_encountered == 3
+    assert result.supported_files_inspected == 1
+    assert result.supported_files_skipped == 1
+    assert result.symlinks_ignored == 0
+    assert result.unsupported_files == 1
+    assert result.files_encountered == (
+        result.supported_files_inspected
+        + result.supported_files_skipped
+        + result.symlinks_ignored
+        + result.unsupported_files
+    )
+
+
+def test_symlink_file_and_dir_are_counted_as_ignored(tmp_path):
+    real = tmp_path / "real.py"
+    real.write_text('os.environ["REAL_KEY"]\n', encoding="utf-8")
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "secret.py").write_text(
+        'os.environ["SYMLINK_SECRET"]\n', encoding="utf-8"
+    )
+    link = tmp_path / "link.py"
+    link_dir = tmp_path / "linked_dir"
+    try:
+        link.symlink_to(real)
+        link_dir.symlink_to(real_dir)
+    except OSError:
+        pytest.skip("symlinks not supported on this platform")
+
+    result = scan_directory(tmp_path)
+
+    assert result.files_encountered == 3
+    assert result.supported_files_inspected == 2
+    assert result.supported_files_skipped == 0
+    assert result.symlinks_ignored == 2
+    assert result.unsupported_files == 0
+    assert result.diagnostics == []
+
+
+def test_nonexistent_scan_root_records_input_diagnostic(tmp_path):
+    missing = tmp_path / "missing"
+    result = scan_directory(missing)
+
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.INPUT_PATH_INVALID
+    )
+    assert diagnostic.severity == "error"
+    assert diagnostic.path == "."
+    assert diagnostic.line is None
+    assert "cannot access input path" in diagnostic.message
+    assert str(tmp_path) not in diagnostic.message
+    assert result.files_encountered == 0
+    assert result.supported_files_inspected == 0
+
+
+def test_file_scan_root_records_input_diagnostic(tmp_path):
+    not_dir = make_file(tmp_path / "app.py", 'os.environ["VISIBLE_KEY"]\n')
+
+    result = scan_directory(not_dir)
+
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.INPUT_PATH_INVALID
+    )
+    assert diagnostic.severity == "error"
+    assert diagnostic.path == "."
+    assert diagnostic.line is None
+    assert diagnostic.message == "input path is not a directory"
+    assert result.all_keys == frozenset()
+
+
+def test_inaccessible_scan_root_records_input_diagnostic(tmp_path, monkeypatch):
+    root = tmp_path / "blocked"
+    root.mkdir()
+
+    original_stat = Path.stat
+
+    def deny_root(self, *args, **kwargs):
+        if self == root:
+            raise PermissionError(13, "Permission denied", str(root))
+        return original_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_root)
+    result = scan_directory(root)
+
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.INPUT_PATH_INVALID
+    )
+    assert diagnostic.severity == "error"
+    assert diagnostic.path == "."
+    assert "cannot access input path" in diagnostic.message
+    assert "Permission denied" in diagnostic.message
+    assert str(tmp_path) not in diagnostic.message
+
+
 def test_oversized_unsupported_file_is_not_a_diagnostic(tmp_path):
     big = tmp_path / "image.png"
     big.write_bytes(b"x" * (FILE_SIZE_LIMIT + 1))

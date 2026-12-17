@@ -256,3 +256,45 @@ def test_dynamic_reference_is_reported_without_failing(tmp_path, capsys):
     assert data["status"] == "pass"
     assert data["undocumented"] == []
     assert data["dynamic_refs"][0]["raw"] == "os.environ[some_key]"
+
+
+def test_missing_scan_root_makes_scan_incomplete_with_structured_diagnostic(
+    tmp_path, capsys
+):
+    missing = tmp_path / "missing"
+
+    code, out, err = run_cli([str(missing), "--format", "json"], capsys)
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert diagnostic["severity"] == "error"
+    assert diagnostic["path"] == "."
+    assert diagnostic["line"] is None
+    assert "cannot access input path" in diagnostic["message"]
+    assert str(tmp_path) not in diagnostic["message"]
+    assert "env-auditor: error:" in err
+
+
+def test_file_as_scan_root_makes_scan_incomplete_with_structured_diagnostic(
+    tmp_path, capsys
+):
+    not_dir = tmp_path / "not_a_dir.py"
+    not_dir.write_text('os.environ["VISIBLE"]\n', encoding="utf-8")
+
+    code, out, err = run_cli([str(not_dir), "--format", "json"], capsys)
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert diagnostic["path"] == "."
+    assert diagnostic["message"] == "input path is not a directory"
+    assert "env-auditor: error:" in err

@@ -135,7 +135,9 @@ Dynamic references like `process.env[someVariable]` are flagged separately, they
 |---|---|
 | `0` | Clean |
 | `1` | Undocumented vars found, stale vars with `--strict`, or missing `required_keys` |
-| `2` | Tool error — bad args, missing files, etc. |
+| `2` | Tool or configuration error, or an incomplete scan (skipped supported files/lines, unreadable files, invalid encoding, traversal errors, invalid input path) |
+
+An incomplete scan still reports the findings and diagnostics it collected. Text output shows `Result: INCOMPLETE`; JSON sets `"status": "incomplete"` and legacy `"result": "fail"`.
 
 ## CI integration
 
