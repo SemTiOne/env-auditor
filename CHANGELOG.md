@@ -11,12 +11,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - JSON reports include `status`, `exit_code`, and structured `diagnostics` alongside the legacy `result` field. An incomplete scan sets legacy `result` to `fail` so older consumers cannot treat it as a successful audit.
 
 ### Changed
-- Exit code `2` now also represents material incomplete scans: skipped supported files or overlong lines, unreadable files, `stat()` failures, invalid UTF-8, directory traversal errors, and invalid input paths. Such scans display `Result: INCOMPLETE` and never `PASS`.
+- Exit code `2` now also represents material incomplete scans: skipped supported files or overlong lines, unreadable files, `stat()` failures, invalid UTF-8, directory traversal errors, and invalid or unresolvable input paths. Such scans display `Result: INCOMPLETE` and never `PASS`.
 - CLI stderr lines now use the diagnostic severity (`error` or `warning`) instead of labeling every diagnostic as a warning.
 - macOS CI runs only Python 3.10 and 3.14; Python 3.11–3.13 remain covered on Linux and Windows.
 
 ### Fixed
-- A scan that skipped a supported file or overlong supported line, could not read or decode a supported file, failed to traverse a directory, or received an invalid input path could previously report `PASS` with exit code `0`; it now reports `INCOMPLETE` with exit code `2` while preserving any findings already collected.
+- A scan that skipped a supported file or overlong supported line, could not read or decode a supported file, failed to traverse a directory, or received an invalid or unresolvable input path could previously report `PASS` with exit code `0`; it now reports `INCOMPLETE` with exit code `2` while preserving any findings already collected.
 - The 1 MB file-size limit now applies only to supported source files. Unsupported files such as images, archives, and lockfiles are ignored before the size check and no longer produce a misleading size warning.
 
 ## [0.2.0] - 2026-07-15

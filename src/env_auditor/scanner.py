@@ -160,6 +160,8 @@ def sanitize_raw(text: str) -> str:
 def scan_directory(
     root: Path,
     extra_exclude: list[Path] | None = None,
+    *,
+    input_path_error: Exception | None = None,
 ) -> ScanResult:
     """Walk *root* recursively and extract all env var references.
 
@@ -176,8 +178,11 @@ def scan_directory(
     - ``extra_exclude`` paths must be within root (enforced by caller).
 
     Args:
-        root: Resolved absolute path to scan root.
+        root: Resolved absolute path to scan root, or the raw path when
+            resolution failed.
         extra_exclude: Additional resolved absolute paths to exclude.
+        input_path_error: Resolution failure from the caller. When provided,
+            it is reported as INPUT_PATH_INVALID without accessing *root*.
 
     Returns:
         ScanResult containing references, dynamic refs, and diagnostics for
@@ -196,6 +201,21 @@ def scan_directory(
             excluded_abs.add(excl)
 
     result = ScanResult()
+
+    if input_path_error is not None:
+        message = "cannot resolve input path"
+        if isinstance(input_path_error, OSError):
+            message = f"{message}: {_error_reason(input_path_error)}"
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.INPUT_PATH_INVALID,
+                severity="error",
+                path=".",
+                line=None,
+                message=message,
+            )
+        )
+        return result
 
     try:
         root_mode = root.stat().st_mode

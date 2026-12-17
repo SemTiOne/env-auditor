@@ -117,34 +117,24 @@ def _build_parser() -> argparse.ArgumentParser:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def _resolve_scan_root(raw_path: str) -> Path:
+def _resolve_scan_root(raw_path: str) -> tuple[Path, Exception | None]:
     """Resolve the scan root directory.
 
-    Missing, non-directory, and inaccessible roots are reported by the scanner
-    as structured ``INPUT_PATH_INVALID`` diagnostics so the audit ends with
-    ``INCOMPLETE`` and exit code 2.
+    Resolution failures are returned to the audit pipeline so the scanner can
+    report them as structured ``INPUT_PATH_INVALID`` diagnostics instead of
+    aborting before a report is rendered.
 
     Args:
         raw_path: Raw path string from CLI argument.
 
     Returns:
-        Resolved absolute Path.
-
-    Raises:
-        SystemExit(2): If the path itself cannot be resolved.
+        ``(resolved_path, None)`` on success, otherwise the unresolved path and
+        the exception raised by resolution.
     """
-    resolved: Path | None = None
     try:
-        resolved = Path(raw_path).resolve()
-    except (OSError, ValueError) as exc:
-        _die(f"Invalid path '{raw_path}': {exc}")
-
-    # resolved is always set here — _die exits, but the type checker
-    # doesn't know that, so we guard explicitly.
-    if resolved is None:  # pragma: no cover
-        _die(f"Could not resolve path '{raw_path}'")
-
-    return resolved
+        return Path(raw_path).resolve(), None
+    except (OSError, ValueError, RuntimeError) as exc:
+        return Path(raw_path), exc
 
 
 def _resolve_env_files(raw_files: list[str], scan_root: Path) -> list[Path]:
@@ -267,30 +257,40 @@ def _run_audit(
     scan_root: Path,
     cfg: EnvAuditorConfig,
     use_color: bool,
+    *,
+    input_path_error: Exception | None = None,
 ) -> tuple[int, str]:
     """Execute the full audit pipeline.
 
     Args:
-        scan_root: Resolved absolute path to scan.
+        scan_root: Resolved absolute path to scan, or the raw path when
+            resolution failed.
         cfg: Merged configuration.
         use_color: Whether to emit ANSI color codes in text output.
+        input_path_error: Resolution failure for the scan root, if any.
 
     Returns:
         ``(exit_code, rendered_output)`` tuple.
     """
-    env_paths = _resolve_env_files(cfg.env_files, scan_root)
-    if not env_paths:
-        print(
-            "env-auditor: warning: no env files found; "
-            "all code references will be reported as undocumented.",
-            file=sys.stderr,
-        )
-
+    env_paths: list[Path] = []
     extra_exclude: list[Path] = []
-    if cfg.exclude_dirs:
-        extra_exclude = _resolve_exclude_dirs(cfg.exclude_dirs, scan_root)
+    if input_path_error is None:
+        env_paths = _resolve_env_files(cfg.env_files, scan_root)
+        if not env_paths:
+            print(
+                "env-auditor: warning: no env files found; "
+                "all code references will be reported as undocumented.",
+                file=sys.stderr,
+            )
 
-    scan_result = scan_directory(scan_root, extra_exclude=extra_exclude or None)
+        if cfg.exclude_dirs:
+            extra_exclude = _resolve_exclude_dirs(cfg.exclude_dirs, scan_root)
+
+    scan_result = scan_directory(
+        scan_root,
+        extra_exclude=extra_exclude or None,
+        input_path_error=input_path_error,
+    )
     for diagnostic in scan_result.diagnostics:
         print(
             f"env-auditor: {diagnostic.severity}: {diagnostic.message}",
@@ -343,9 +343,11 @@ def main(argv: list[str] | None = None) -> None:
 
     use_color = (not args.no_color) and supports_color()
 
-    scan_root = _resolve_scan_root(args.path)
+    scan_root, input_path_error = _resolve_scan_root(args.path)
     cfg = _build_config(args, scan_root)
 
-    exit_code, output = _run_audit(scan_root, cfg, use_color)
+    exit_code, output = _run_audit(
+        scan_root, cfg, use_color, input_path_error=input_path_error
+    )
     print(output)
     sys.exit(exit_code)

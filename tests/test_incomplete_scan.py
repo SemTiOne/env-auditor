@@ -298,3 +298,68 @@ def test_file_as_scan_root_makes_scan_incomplete_with_structured_diagnostic(
     assert diagnostic["path"] == "."
     assert diagnostic["message"] == "input path is not a directory"
     assert "env-auditor: error:" in err
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_message"),
+    [
+        (
+            RuntimeError("Symlink loop from '/private/loop'"),
+            "cannot resolve input path",
+        ),
+        (ValueError("embedded null byte"), "cannot resolve input path"),
+        (
+            OSError(13, "Permission denied"),
+            "cannot resolve input path: Permission denied",
+        ),
+    ],
+    ids=["runtime-error", "value-error", "os-error"],
+)
+def test_scan_root_resolution_failure_is_incomplete(
+    tmp_path, capsys, monkeypatch, exc, expected_message
+):
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+
+    def fail_resolve(self, *args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+
+    code, out, err = run_cli(scan_args(tmp_path, env_path, "--format", "json"), capsys)
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert diagnostic["severity"] == "error"
+    assert diagnostic["path"] == "."
+    assert diagnostic["line"] is None
+    assert diagnostic["message"] == expected_message
+    assert str(tmp_path) not in diagnostic["message"]
+    assert "env-auditor: error:" in err
+
+
+def test_cyclic_symlink_scan_root_is_incomplete(tmp_path, capsys):
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    try:
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not supported on this platform")
+
+    code, out, err = run_cli([str(loop_a), "--format", "json"], capsys)
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert "input path" in diagnostic["message"]
+    assert str(tmp_path) not in diagnostic["message"]
+    assert "env-auditor: error:" in err
