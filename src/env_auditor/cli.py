@@ -15,7 +15,6 @@ from env_auditor.config import (
     load_config_from_file,
     merge_cli_into_config,
 )
-from env_auditor.models import DiagnosticCode
 from env_auditor.parser import parse_env_files
 from env_auditor.reporter import render_json, render_text
 from env_auditor.scanner import scan_directory
@@ -217,7 +216,7 @@ def _resolve_exclude_dirs(raw_dirs: list[str], scan_root: Path) -> list[Path]:
 
 
 def _die(msg: str) -> NoReturn:
-    """Print an error to stderr and exit with code 2 (tool error)."""
+    """Print an error to stderr and exit with code 2 (tool/config error)."""
     print(f"env-auditor: error: {msg}", file=sys.stderr)
     sys.exit(2)
 
@@ -293,12 +292,7 @@ def _run_audit(
 
     scan_result = scan_directory(scan_root, extra_exclude=extra_exclude or None)
     for diagnostic in scan_result.diagnostics:
-        if diagnostic.code in (
-            DiagnosticCode.FILE_TOO_LARGE,
-            DiagnosticCode.FILE_UNREADABLE,
-            DiagnosticCode.GITIGNORE_TOO_LARGE,
-        ):
-            print(f"env-auditor: warning: {diagnostic.message}", file=sys.stderr)
+        print(f"env-auditor: warning: {diagnostic.message}", file=sys.stderr)
 
     parsed_env = parse_env_files(env_paths)
     result = evaluate_audit(cfg, scan_result, parsed_env)
@@ -323,7 +317,7 @@ def main(argv: list[str] | None = None) -> None:
     Exit codes:
         0 — clean
         1 — undocumented variables found (or stale with --strict)
-        2 — tool error (bad arguments, unreadable config, etc.)
+        2 — tool or configuration error, or materially incomplete scan
     """
     # Force UTF-8 for stdout/stderr regardless of platform locale. Without
     # this, Windows defaults non-console output (piped, redirected to a

@@ -93,6 +93,10 @@ class ScanResult:
         """All env var names found in source code."""
         return frozenset(self.references.keys())
 
+    @property
+    def incomplete(self) -> bool:
+        return any(d.severity == "error" for d in self.diagnostics)
+
 
 @dataclass(frozen=True)
 class ScanSnapshot:
@@ -121,6 +125,10 @@ class ScanSnapshot:
     def all_keys(self) -> frozenset[str]:
         return frozenset(self.references)
 
+    @property
+    def incomplete(self) -> bool:
+        return any(d.severity == "error" for d in self.diagnostics)
+
 
 def sanitize_raw(text: str) -> str:
     """Strip ANSI escape sequences and control characters from *text*.
@@ -148,6 +156,8 @@ def scan_directory(
     - Unsupported file types are ignored before any size or read check.
     - Files over 1 MB are skipped and recorded as FILE_TOO_LARGE diagnostics.
     - Lines over 2000 characters are skipped and recorded as LINE_TOO_LONG.
+    - Unreadable, undecodable, or untraversable inputs are recorded as
+      diagnostics instead of being treated as clean.
     - No file is imported, eval'd, or executed; all reading is raw text.
     - Dynamic reference raw content is sanitized before storage (ANSI injection).
     - Occurrences per key are capped to prevent unbounded memory use.
@@ -180,19 +190,37 @@ def scan_directory(
     if gitignore_diagnostic is not None:
         result.diagnostics.append(gitignore_diagnostic)
 
-    for dirpath_str, dirnames, filenames in os.walk(str(root), followlinks=False):
+    def on_walk_error(error: OSError) -> None:
+        filename = error.filename
+        if isinstance(filename, str) and filename:
+            path = _rel(Path(filename), root)
+        else:
+            path = "."
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.TRAVERSAL_ERROR,
+                severity="error",
+                path=path,
+                line=None,
+                message=f"cannot traverse {path}: {_error_reason(error)}",
+            )
+        )
+
+    for dirpath_str, dirnames, filenames in os.walk(
+        str(root), followlinks=False, onerror=on_walk_error
+    ):
         dirpath = Path(dirpath_str)
 
         # Prune excluded directories in-place so os.walk doesn't descend
-        dirnames[:] = [
+        dirnames[:] = sorted(
             d
             for d in dirnames
             if d not in excluded_names
             and not _is_symlink(dirpath / d)
             and (dirpath / d) not in excluded_abs
-        ]
+        )
 
-        for filename in filenames:
+        for filename in sorted(filenames):
             filepath = dirpath / filename
 
             # Never follow symlinks
@@ -220,14 +248,25 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
     if not patterns:
         return
 
+    rel = _rel(filepath, root)
+
     # Guard: file size
     try:
         size = filepath.stat().st_size
-    except OSError:
+    except OSError as exc:
+        result.skipped_files.append(rel)
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.FILE_UNREADABLE,
+                severity="error",
+                path=rel,
+                line=None,
+                message=f"cannot stat {rel}: {_error_reason(exc)}",
+            )
+        )
         return
 
     if size > FILE_SIZE_LIMIT:
-        rel = _rel(filepath, root)
         result.skipped_files.append(rel)
         result.diagnostics.append(
             ScanDiagnostic(
@@ -240,11 +279,22 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
         )
         return
 
-    # Guard: readable
+    # Guard: readable and valid UTF-8
     try:
-        content = filepath.read_text(encoding="utf-8", errors="replace")
-    except (OSError, PermissionError, UnicodeDecodeError) as exc:
-        rel = _rel(filepath, root)
+        content = filepath.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        result.skipped_files.append(rel)
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.FILE_INVALID_ENCODING,
+                severity="error",
+                path=rel,
+                line=None,
+                message=f"cannot decode {rel} as UTF-8: {exc.reason}",
+            )
+        )
+        return
+    except OSError as exc:
         result.skipped_files.append(rel)
         result.diagnostics.append(
             ScanDiagnostic(
@@ -252,12 +302,11 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
                 severity="error",
                 path=rel,
                 line=None,
-                message=f"cannot read {rel}: {exc}",
+                message=f"cannot read {rel}: {_error_reason(exc)}",
             )
         )
         return
 
-    rel_path = _rel(filepath, root)
     lines = content.splitlines()
 
     for lineno, line in enumerate(lines, start=1):
@@ -267,7 +316,7 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
                 ScanDiagnostic(
                     code=DiagnosticCode.LINE_TOO_LONG,
                     severity="error",
-                    path=rel_path,
+                    path=rel,
                     line=lineno,
                     message=f"line exceeds the {MAX_LINE_LENGTH} character scan limit",
                 )
@@ -295,7 +344,7 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
                     existing = result.references.setdefault(key, [])
                     # Cap occurrences to avoid unbounded memory on huge repos
                     if len(existing) < MAX_OCCURRENCES_PER_KEY:
-                        existing.append(Occurrence(file=rel_path, line=lineno))
+                        existing.append(Occurrence(file=rel, line=lineno))
 
             # Dynamic patterns — flag for manual review
             for regex in lang_pattern.dynamic_patterns:
@@ -303,7 +352,7 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
                     # Sanitize raw content before storage — prevents ANSI injection
                     raw = sanitize_raw(match.group(0).strip())
                     result.dynamic_refs.append(
-                        DynamicRef(file=rel_path, line=lineno, raw=raw)
+                        DynamicRef(file=rel, line=lineno, raw=raw)
                     )
 
 
@@ -313,6 +362,11 @@ def _rel(filepath: Path, root: Path) -> str:
         return str(filepath.relative_to(root))
     except ValueError:
         return str(filepath)
+
+
+def _error_reason(exc: OSError) -> str:
+    """Return a stable, path-free error detail for diagnostics."""
+    return exc.strerror or str(exc) or type(exc).__name__
 
 
 def _get_patterns(filepath: Path) -> list[LanguagePattern]:

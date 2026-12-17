@@ -220,6 +220,7 @@ def test_node_modules_excluded(tmp_path):
     result = scan_directory(tmp_path)
     assert "VISIBLE_KEY" in result.all_keys
     assert "HIDDEN_KEY" not in result.all_keys
+    assert result.diagnostics == []
 
 
 def test_git_dir_excluded(tmp_path):
@@ -284,6 +285,18 @@ def test_extra_exclude_matches_path_not_basename(tmp_path):
         "root-level vendor/ was wrongly excluded due to basename-only matching"
     )
     assert "SRC_VENDOR_KEY" not in result.all_keys
+    assert result.diagnostics == []
+
+
+def test_excluded_dir_with_oversized_file_is_not_a_diagnostic(tmp_path):
+    big = tmp_path / "vendor" / "big.py"
+    big.parent.mkdir()
+    big.write_bytes(b"x" * (FILE_SIZE_LIMIT + 1))
+
+    result = scan_directory(tmp_path, extra_exclude=[tmp_path / "vendor"])
+
+    assert result.diagnostics == []
+    assert result.skipped_files == []
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -300,6 +313,7 @@ def test_large_file_skipped(tmp_path):
     diagnostic = next(
         d for d in result.diagnostics if d.code is DiagnosticCode.FILE_TOO_LARGE
     )
+    assert diagnostic.severity == "error"
     assert diagnostic.path == "big.py"
     assert diagnostic.line is None
 
@@ -320,6 +334,7 @@ def test_overlong_line_records_diagnostic(tmp_path):
     diagnostic = next(
         d for d in result.diagnostics if d.code is DiagnosticCode.LINE_TOO_LONG
     )
+    assert diagnostic.severity == "error"
     assert diagnostic.path == "app.py"
     assert diagnostic.line == 1
 
@@ -346,6 +361,7 @@ def test_symlink_file_skipped(tmp_path):
     files = [o.file for o in occurrences]
     # 'link.py' should not appear
     assert not any("link.py" in f for f in files)
+    assert result.diagnostics == []
 
 
 def test_symlink_dir_skipped(tmp_path):
@@ -364,6 +380,7 @@ def test_symlink_dir_skipped(tmp_path):
     # Should find via real_dir but not via linked_dir (followlinks=False)
     files = [o.file for o in result.references.get("SYMLINK_SECRET", [])]
     assert not any("linked_dir" in f for f in files)
+    assert result.diagnostics == []
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -386,7 +403,11 @@ def test_unreadable_file_handled_gracefully(tmp_path):
         result = scan_directory(tmp_path)
         assert "LOCKED_KEY" not in result.all_keys
         assert "locked.py" in result.skipped_files
-        assert any(d.code is DiagnosticCode.FILE_UNREADABLE for d in result.diagnostics)
+        diagnostic = next(
+            d for d in result.diagnostics if d.code is DiagnosticCode.FILE_UNREADABLE
+        )
+        assert diagnostic.severity == "error"
+        assert diagnostic.path == "locked.py"
     finally:
         p.chmod(0o644)
 
@@ -430,21 +451,40 @@ def test_sample_project(tmp_path):
 
 
 def test_nonexistent_file_stat_skipped(tmp_path, monkeypatch):
-    """Files that disappear between walk and stat are handled gracefully."""
+    """Files that disappear between walk and stat are reported, not fatal."""
     import env_auditor.scanner as sc
 
-    def fake_stat(self):
-        raise OSError("no such file")
+    vanish = make_file(tmp_path / "vanish.py", 'os.environ["VANISH_KEY"]\n')
+    make_file(tmp_path / "keep.py", 'os.environ["KEEP_KEY"]\n')
 
-    make_file(tmp_path / "vanish.py", 'os.environ["VANISH_KEY"]\n')
+    original_stat = Path.stat
+
+    def fake_stat(self, *args, **kwargs):
+        if self == vanish:
+            raise OSError("no such file")
+        return original_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
     result = scan_directory(tmp_path)
-    # If we get here without raising, the error path was exercised through monkeypatch below
-    # This test just verifies clean scan normally
+
     assert isinstance(result, sc.ScanResult)
+    assert "VANISH_KEY" not in result.all_keys
+    assert "KEEP_KEY" in result.all_keys
+    assert "vanish.py" in result.skipped_files
+    diagnostic = next(
+        d
+        for d in result.diagnostics
+        if d.code is DiagnosticCode.FILE_UNREADABLE and d.path == "vanish.py"
+    )
+    assert diagnostic.severity == "error"
+    assert diagnostic.line is None
+    assert "cannot stat vanish.py" in diagnostic.message
+    assert "no such file" in diagnostic.message
+    assert str(tmp_path) not in diagnostic.message
 
 
 def test_scan_file_unicode_error_handled(tmp_path, monkeypatch):
-    """Files that raise on read are skipped and logged."""
+    """Decoding failures are skipped and recorded as invalid encoding."""
     from pathlib import Path
 
     import env_auditor.scanner as sc
@@ -467,6 +507,72 @@ def test_scan_file_unicode_error_handled(tmp_path, monkeypatch):
     assert "GOOD_KEY" not in result.references
     rel = str(p.relative_to(tmp_path))
     assert rel in result.skipped_files
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.FILE_INVALID_ENCODING
+    )
+    assert diagnostic.severity == "error"
+    assert diagnostic.path == "bad.py"
+    assert diagnostic.line is None
+    assert "UTF-8" in diagnostic.message
+    assert "bad" in diagnostic.message
+
+
+def test_invalid_encoding_records_diagnostic(tmp_path):
+    (tmp_path / "bad.py").write_bytes(b'os.environ["GOOD_KEY"]\n\xff\xfe\n')
+
+    result = scan_directory(tmp_path)
+
+    assert "GOOD_KEY" not in result.all_keys
+    assert "bad.py" in result.skipped_files
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.FILE_INVALID_ENCODING
+    )
+    assert diagnostic.severity == "error"
+    assert diagnostic.path == "bad.py"
+    assert diagnostic.line is None
+    assert "cannot decode bad.py as UTF-8" in diagnostic.message
+    assert str(tmp_path) not in diagnostic.message
+
+
+def test_walk_error_records_diagnostic(tmp_path, monkeypatch):
+    import env_auditor.scanner as sc
+
+    def fake_walk(root, followlinks=False, onerror=None):
+        if onerror is not None:
+            onerror(OSError(13, "Permission denied", str(tmp_path / "blocked")))
+        return iter(())
+
+    monkeypatch.setattr(sc.os, "walk", fake_walk)
+    result = scan_directory(tmp_path)
+
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.TRAVERSAL_ERROR
+    )
+    assert diagnostic.severity == "error"
+    assert diagnostic.path == "blocked"
+    assert diagnostic.line is None
+    assert "cannot traverse blocked" in diagnostic.message
+    assert "Permission denied" in diagnostic.message
+    assert str(tmp_path) not in diagnostic.message
+
+
+def test_walk_error_without_filename_uses_scan_root(tmp_path, monkeypatch):
+    import env_auditor.scanner as sc
+
+    def fake_walk(root, followlinks=False, onerror=None):
+        if onerror is not None:
+            onerror(OSError("walk failed"))
+        return iter(())
+
+    monkeypatch.setattr(sc.os, "walk", fake_walk)
+    result = scan_directory(tmp_path)
+
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.TRAVERSAL_ERROR
+    )
+    assert diagnostic.path == "."
+    assert "cannot traverse ." in diagnostic.message
+    assert "walk failed" in diagnostic.message
 
 
 # ──────────────────────────────────────────────────────────────────────────────

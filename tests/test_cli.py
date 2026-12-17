@@ -72,7 +72,7 @@ def test_exit_2_on_invalid_path(tmp_path):
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def test_warns_on_file_too_large(tmp_path, capsys):
+def test_warns_on_file_too_large_and_exits_2(tmp_path, capsys):
     make_project(
         tmp_path,
         code='import os\nurl = os.environ["BIG_KEY"]\n',
@@ -86,10 +86,11 @@ def test_warns_on_file_too_large(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "exceeds 1 MB limit" in captured.err
     assert "big.py" in captured.err
-    assert exc.value.code == 0
+    assert "Result: INCOMPLETE" in captured.out
+    assert exc.value.code == 2
 
 
-def test_warns_on_unreadable_file(tmp_path, capsys, monkeypatch):
+def test_warns_on_unreadable_file_and_exits_2(tmp_path, capsys, monkeypatch):
     make_project(tmp_path, code="", env_content="")
     locked = tmp_path / "locked.py"
     locked.write_text('os.environ["LOCKED_KEY"]\n', encoding="utf-8")
@@ -109,10 +110,11 @@ def test_warns_on_unreadable_file(tmp_path, capsys, monkeypatch):
     captured = capsys.readouterr()
     assert "cannot read" in captured.err
     assert "locked.py" in captured.err
-    assert exc.value.code == 0
+    assert "Result: INCOMPLETE" in captured.out
+    assert exc.value.code == 2
 
 
-def test_overlong_line_does_not_print_warning(tmp_path, capsys):
+def test_overlong_line_warns_and_exits_2(tmp_path, capsys):
     make_project(tmp_path, code="", env_content="")
     (tmp_path / "long.py").write_text(
         "x" * (MAX_LINE_LENGTH + 1) + "\n", encoding="utf-8"
@@ -122,9 +124,10 @@ def test_overlong_line_does_not_print_warning(tmp_path, capsys):
         main([str(tmp_path), "--env", str(tmp_path / ".env.example")])
 
     captured = capsys.readouterr()
-    assert captured.err == ""
-    assert "PASS" in captured.out
-    assert exc.value.code == 0
+    assert "line exceeds the 2000 character scan limit" in captured.err
+    assert "Result: INCOMPLETE" in captured.out
+    assert "PASS" not in captured.out
+    assert exc.value.code == 2
 
 
 def test_warns_on_oversized_gitignore(tmp_path, capsys):
@@ -136,6 +139,7 @@ def test_warns_on_oversized_gitignore(tmp_path, capsys):
 
     captured = capsys.readouterr()
     assert ".gitignore exceeds 512 KB" in captured.err
+    assert "Result: PASS" in captured.out
     assert exc.value.code == 0
 
 
