@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - macOS CI runs only Python 3.10 and 3.14; Python 3.11–3.13 remain covered on Linux and Windows.
 
 ### Fixed
-- A scan that skipped a supported file or overlong supported line, could not read or decode a supported file, failed to traverse a directory, or received an invalid or unresolvable input path could previously report `PASS` with exit code `0`; it now reports `INCOMPLETE` with exit code `2` while preserving any findings already collected.
+- Skipped supported files or overlong supported lines, unreadable or undecodable files, and traversal errors could previously produce `PASS` with exit code `0`; they now produce `INCOMPLETE` with exit code `2`. Invalid or unresolvable scan roots now produce a structured `INPUT_PATH_INVALID` diagnostic and an `INCOMPLETE` report instead of exiting or raising before the report is rendered.
 - The 1 MB file-size limit now applies only to supported source files. Unsupported files such as images, archives, and lockfiles are ignored before the size check and no longer produce a misleading size warning.
 
 ## [0.2.0] - 2026-07-15
