@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from env_auditor.cli import main
+from env_auditor.config import CONFIG_FILE_SIZE_LIMIT
 from env_auditor.scanner import AUX_FILE_SIZE_LIMIT, FILE_SIZE_LIMIT, MAX_LINE_LENGTH
 
 
@@ -27,6 +28,61 @@ def write_project(tmp_path: Path, code: str, env: str) -> Path:
 
 def scan_args(tmp_path: Path, env_path: Path, *extra: str) -> list[str]:
     return [str(tmp_path), "--env", str(env_path), "--no-color", *extra]
+
+
+def deny_file_reads(monkeypatch, target: Path) -> None:
+    """Simulate a read permission error for *target* across TOML loaders."""
+    import builtins
+
+    original_open = builtins.open
+    original_read_text = Path.read_text
+
+    def deny_open(file, *args, **kwargs):
+        try:
+            candidate = Path(file)
+        except TypeError:
+            candidate = None
+        if candidate == target:
+            raise PermissionError(13, "Permission denied", str(target))
+        return original_open(file, *args, **kwargs)
+
+    def deny_read_text(self, *args, **kwargs):
+        if self == target:
+            raise PermissionError(13, "Permission denied", str(target))
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", deny_open)
+    monkeypatch.setattr(Path, "read_text", deny_read_text)
+
+
+def deny_path_access(monkeypatch, target: Path) -> None:
+    """Model pathlib permission semantics for *target*.
+
+    ``Path.stat()`` raises ``PermissionError``, while ``Path.exists()`` and
+    ``Path.is_file()`` swallow the error and return ``False``.
+    """
+    original_stat = Path.stat
+    original_exists = Path.exists
+    original_is_file = Path.is_file
+
+    def deny_stat(self, *args, **kwargs):
+        if self == target:
+            raise PermissionError(13, "Permission denied", str(self))
+        return original_stat(self, *args, **kwargs)
+
+    def deny_exists(self, *args, **kwargs):
+        if self == target:
+            return False
+        return original_exists(self, *args, **kwargs)
+
+    def deny_is_file(self, *args, **kwargs):
+        if self == target:
+            return False
+        return original_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_stat)
+    monkeypatch.setattr(Path, "exists", deny_exists)
+    monkeypatch.setattr(Path, "is_file", deny_is_file)
 
 
 def test_oversized_supported_file_makes_scan_incomplete(tmp_path, capsys):
@@ -367,56 +423,35 @@ def test_cyclic_symlink_scan_root_is_incomplete(tmp_path, capsys):
 
 @pytest.mark.parametrize(
     "failure_point",
-    [
-        "config_discovery",
-        "env_resolve",
-        "env_exists",
-        "env_is_file",
-        "exclude_resolve",
-        "gitignore_probe",
-    ],
+    ["config_discovery", "config_explicit", "env_file", "gitignore"],
 )
-def test_inaccessible_scan_root_preflight_is_incomplete(
+def test_path_stat_permission_error_is_incomplete(
     tmp_path, capsys, monkeypatch, failure_point
 ):
-    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
-    exclude_path = tmp_path / "vendor"
-    gitignore_path = tmp_path / ".gitignore"
-    original_is_file = Path.is_file
-    original_exists = Path.exists
-    original_resolve = Path.resolve
+    env_path = write_project(tmp_path, "# no references\n", "VISIBLE=1\n")
+    gitignore = tmp_path / ".gitignore"
+    gitignore.write_text("ignored_dir/\n", encoding="utf-8")
+    config_path = tmp_path / ".env-auditorrc"
+    extra_args: list[str] = []
+    if failure_point == "config_discovery":
+        config_path.write_text('required_keys = ["MISSING"]\n', encoding="utf-8")
+        denied = config_path
+        expected_path = ".env-auditorrc"
+    elif failure_point == "config_explicit":
+        config_path = tmp_path / "custom.toml"
+        config_path.write_text('required_keys = ["MISSING"]\n', encoding="utf-8")
+        denied = config_path
+        expected_path = "custom.toml"
+        extra_args = ["--config", str(config_path)]
+    elif failure_point == "env_file":
+        denied = env_path
+        expected_path = ".env.example"
+    else:
+        denied = gitignore
+        expected_path = ".gitignore"
 
-    def deny_is_file(self, *args, **kwargs):
-        if (
-            (
-                failure_point == "config_discovery"
-                and self.parent == tmp_path
-                and self != env_path
-            )
-            or (failure_point == "env_is_file" and self == env_path)
-            or (failure_point == "gitignore_probe" and self == gitignore_path)
-        ):
-            raise PermissionError(13, "Permission denied", str(self))
-        return original_is_file(self, *args, **kwargs)
+    deny_path_access(monkeypatch, denied)
 
-    def deny_exists(self, *args, **kwargs):
-        if failure_point == "env_exists" and self == env_path:
-            raise PermissionError(13, "Permission denied", str(self))
-        return original_exists(self, *args, **kwargs)
-
-    def deny_resolve(self, *args, **kwargs):
-        denied = exclude_path if failure_point == "exclude_resolve" else env_path
-        if self == denied and failure_point in {"env_resolve", "exclude_resolve"}:
-            raise PermissionError(13, "Permission denied", str(self))
-        return original_resolve(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "is_file", deny_is_file)
-    monkeypatch.setattr(Path, "exists", deny_exists)
-    monkeypatch.setattr(Path, "resolve", deny_resolve)
-
-    extra_args = (
-        ["--exclude", str(exclude_path)] if failure_point == "exclude_resolve" else []
-    )
     code, out, err = run_cli(
         scan_args(tmp_path, env_path, "--format", "json", *extra_args), capsys
     )
@@ -430,9 +465,14 @@ def test_inaccessible_scan_root_preflight_is_incomplete(
         d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
     )
     assert diagnostic["severity"] == "error"
-    assert diagnostic["path"] == "."
+    assert diagnostic["path"] == expected_path
     assert diagnostic["line"] is None
-    assert diagnostic["message"] == "cannot access input path: Permission denied"
+    expected_message = (
+        "cannot access config file: Permission denied"
+        if failure_point == "config_discovery"
+        else "cannot access input path: Permission denied"
+    )
+    assert diagnostic["message"] == expected_message
     assert str(tmp_path) not in diagnostic["message"]
     assert "env-auditor: error:" in err
     assert "Traceback" not in err
@@ -493,7 +533,7 @@ def test_unreadable_env_file_makes_scan_incomplete(tmp_path, capsys, monkeypatch
         d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
     )
     assert diagnostic["severity"] == "error"
-    assert diagnostic["path"] == "."
+    assert diagnostic["path"] == ".env.example"
     assert diagnostic["line"] is None
     assert diagnostic["message"] == "cannot access input path: Permission denied"
     assert str(tmp_path) not in diagnostic["message"]
@@ -527,7 +567,7 @@ def test_unreadable_gitignore_makes_scan_incomplete(tmp_path, capsys, monkeypatc
         d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
     )
     assert diagnostic["severity"] == "error"
-    assert diagnostic["path"] == "."
+    assert diagnostic["path"] == ".gitignore"
     assert diagnostic["line"] is None
     assert diagnostic["message"] == "cannot access input path: Permission denied"
     assert str(tmp_path) not in diagnostic["message"]
@@ -579,6 +619,131 @@ def test_preflight_resolution_failures_are_incomplete(
     )
     assert diagnostic["severity"] == "error"
     assert diagnostic["path"] == "."
+    assert diagnostic["line"] is None
+    assert diagnostic["message"] == "cannot resolve input path"
+    assert str(tmp_path) not in diagnostic["message"]
+    assert "env-auditor: error:" in err
+    assert "Traceback" not in err
+    assert "PASS" not in out
+
+
+@pytest.mark.parametrize(
+    ("config_mode", "expected_path"),
+    [
+        ("auto", ".env-auditorrc"),
+        ("explicit", "custom.toml"),
+    ],
+)
+def test_unreadable_config_makes_scan_incomplete(
+    tmp_path, capsys, monkeypatch, config_mode, expected_path
+):
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    config_name = ".env-auditorrc" if config_mode == "auto" else "custom.toml"
+    config_path = tmp_path / config_name
+    config_path.write_text('required_keys = ["MISSING"]\n', encoding="utf-8")
+    deny_file_reads(monkeypatch, config_path)
+
+    extra_args = ["--config", str(config_path)] if config_mode == "explicit" else []
+    code, out, err = run_cli(
+        scan_args(tmp_path, env_path, "--format", "json", *extra_args), capsys
+    )
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert diagnostic["severity"] == "error"
+    assert diagnostic["path"] == expected_path
+    assert diagnostic["line"] is None
+    assert diagnostic["message"] == "cannot read config file: Permission denied"
+    assert str(tmp_path) not in diagnostic["message"]
+    assert "env-auditor: error:" in err
+    assert "Traceback" not in err
+    assert "PASS" not in out
+
+
+def test_malformed_config_makes_scan_incomplete(tmp_path, capsys, monkeypatch):
+    import env_auditor.config as config_module
+
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    config_path = tmp_path / ".env-auditorrc"
+    config_path.write_text('required_keys = ["MISSING"]\n', encoding="utf-8")
+    original_parse = config_module._parse_toml_file
+
+    def fail_parse(path, is_pyproject):
+        if path == config_path:
+            raise ValueError("invalid TOML")
+        return original_parse(path, is_pyproject=is_pyproject)
+
+    monkeypatch.setattr(config_module, "_parse_toml_file", fail_parse)
+
+    code, out, err = run_cli(scan_args(tmp_path, env_path, "--format", "json"), capsys)
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert diagnostic["severity"] == "error"
+    assert diagnostic["path"] == ".env-auditorrc"
+    assert diagnostic["line"] is None
+    assert diagnostic["message"] == "could not parse config file"
+    assert str(tmp_path) not in diagnostic["message"]
+    assert "env-auditor: error:" in err
+    assert "Traceback" not in err
+    assert "PASS" not in out
+
+
+def test_oversized_config_makes_scan_incomplete(tmp_path, capsys):
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    config_path = tmp_path / ".env-auditorrc"
+    config_path.write_bytes(b"#" * (CONFIG_FILE_SIZE_LIMIT + 1))
+
+    code, out, err = run_cli(scan_args(tmp_path, env_path, "--format", "json"), capsys)
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert diagnostic["severity"] == "error"
+    assert diagnostic["path"] == ".env-auditorrc"
+    assert diagnostic["line"] is None
+    assert diagnostic["message"] == "config file exceeds 512 KB size limit"
+    assert str(tmp_path) not in diagnostic["message"]
+    assert "env-auditor: error:" in err
+    assert "Traceback" not in err
+    assert "PASS" not in out
+
+
+def test_env_path_with_embedded_nul_is_incomplete(tmp_path, capsys):
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    bad_env_path = tmp_path / "bad\0path"
+
+    code, out, err = run_cli(
+        scan_args(tmp_path, env_path, "--env", str(bad_env_path), "--format", "json"),
+        capsys,
+    )
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert diagnostic["severity"] == "error"
     assert diagnostic["line"] is None
     assert diagnostic["message"] == "cannot resolve input path"
     assert str(tmp_path) not in diagnostic["message"]

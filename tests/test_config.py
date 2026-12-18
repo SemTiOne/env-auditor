@@ -3,8 +3,11 @@ from __future__ import annotations
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from env_auditor.config import (
     CONFIG_FILE_SIZE_LIMIT,
+    ConfigError,
     EnvAuditorConfig,
     _dict_to_config,
     _minimal_toml_parse,
@@ -364,16 +367,15 @@ def test_load_config_from_file_no_section_warns_and_defaults(tmp_path, capsys):
     assert cfg.strict is False  # default
 
 
-def test_load_config_from_file_oversized_warns_and_defaults(tmp_path, capsys):
+def test_load_config_from_file_oversized_raises_config_error(tmp_path, capsys):
     p = tmp_path / "myconfig.toml"
     p.write_text(
         "strict = true\n" + "# padding\n" * (CONFIG_FILE_SIZE_LIMIT // 10),
         encoding="utf-8",
     )
-    cfg = load_config_from_file(p)
-    err = capsys.readouterr().err
-    assert "size limit" in err
-    assert cfg.strict is False  # oversized file rejected, default used
+    with pytest.raises(ConfigError, match="size limit"):
+        load_config_from_file(p)
+    assert capsys.readouterr().err == ""
 
 
 def test_load_config_from_file_pyproject_named_file(tmp_path):

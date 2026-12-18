@@ -4,17 +4,20 @@ import argparse
 import re
 import sys
 from pathlib import Path
+from stat import S_ISREG
 from typing import NoReturn
 
 from env_auditor import __version__
 from env_auditor.audit import evaluate_audit
 from env_auditor.colors import supports_color
 from env_auditor.config import (
+    ConfigError,
     EnvAuditorConfig,
     load_config,
     load_config_from_file,
     merge_cli_into_config,
 )
+from env_auditor.models import DiagnosticCode, ScanDiagnostic
 from env_auditor.parser import parse_env_files
 from env_auditor.reporter import render_json, render_text
 from env_auditor.scanner import scan_directory
@@ -148,8 +151,8 @@ def _resolve_env_files(raw_files: list[str], scan_root: Path) -> list[Path]:
         List of resolved Paths for files that exist.
 
     Raises:
-        OSError, ValueError, RuntimeError: If a path cannot be resolved.
-            Callers report these as incomplete-scan diagnostics.
+        OSError, ValueError, RuntimeError: If a path cannot be resolved or
+            accessed. Callers report these as incomplete-scan diagnostics.
     """
     paths: list[Path] = []
     for raw in raw_files:
@@ -157,13 +160,15 @@ def _resolve_env_files(raw_files: list[str], scan_root: Path) -> list[Path]:
         if not p.is_absolute():
             p = scan_root / p
         resolved = p.resolve()
-        if not resolved.exists():
+        try:
+            mode = resolved.stat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
             print(
                 f"env-auditor: warning: env file not found: {resolved}",
                 file=sys.stderr,
             )
             continue
-        if not resolved.is_file():
+        if not S_ISREG(mode):
             _die(f"Env path is not a file: {resolved}")
         paths.append(resolved)
     return paths
@@ -213,6 +218,44 @@ def _die(msg: str) -> NoReturn:
     sys.exit(2)
 
 
+def _project_path(path: Path, scan_root: Path) -> str:
+    """Return a project-relative path, or just the basename if outside root."""
+    try:
+        return str(path.relative_to(scan_root))
+    except ValueError:
+        return path.name or "."
+
+
+def _preflight_diagnostic(
+    exc: Exception,
+    scan_root: Path,
+    path: str | None = None,
+) -> ScanDiagnostic:
+    """Build a structured INPUT_PATH_INVALID diagnostic for a preflight failure."""
+    if isinstance(exc, ConfigError):
+        location = _project_path(exc.path, scan_root)
+        message = str(exc)
+    elif isinstance(exc, OSError):
+        location = path
+        if location is None:
+            filename = exc.filename
+            if isinstance(filename, str) and filename:
+                location = _project_path(Path(filename), scan_root)
+            else:
+                location = "."
+        message = f"cannot access input path: {exc.strerror or type(exc).__name__}"
+    else:
+        location = path or "."
+        message = "cannot resolve input path"
+    return ScanDiagnostic(
+        code=DiagnosticCode.INPUT_PATH_INVALID,
+        severity="error",
+        path=location,
+        line=None,
+        message=message,
+    )
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Config loading
 # ──────────────────────────────────────────────────────────────────────────────
@@ -220,7 +263,7 @@ def _die(msg: str) -> NoReturn:
 
 def _build_config(
     args: argparse.Namespace, scan_root: Path
-) -> tuple[EnvAuditorConfig, Exception | None]:
+) -> tuple[EnvAuditorConfig, ScanDiagnostic | None]:
     """Load config file and apply CLI overrides on top.
 
     Config file is auto-discovered in scan_root unless ``--config`` is given.
@@ -231,22 +274,37 @@ def _build_config(
         scan_root: Resolved scan root.
 
     Returns:
-        Final merged EnvAuditorConfig and a filesystem access or resolution
-        error when config discovery could not complete. Such errors fall back
-        to defaults so the audit pipeline can still render an INCOMPLETE report.
+        Final merged EnvAuditorConfig and an INPUT_PATH_INVALID diagnostic when
+        config discovery could not complete. Config failures fall back to
+        defaults plus CLI overrides so the audit pipeline can still render an
+        INCOMPLETE report.
     """
-    config_error: Exception | None = None
+    cfg = EnvAuditorConfig()
+    preflight_diagnostic: ScanDiagnostic | None = None
+    config_path: Path | None = None
     try:
         if args.config:
             config_path = Path(args.config).resolve()
-            if not config_path.is_file():
+            try:
+                mode = config_path.stat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                _die(f"Config file not found: {config_path}")
+            if not S_ISREG(mode):
                 _die(f"Config file not found: {config_path}")
             cfg = load_config_from_file(config_path)
         else:
             cfg = load_config(scan_root)
+    except ConfigError as exc:
+        cfg = EnvAuditorConfig()
+        preflight_diagnostic = _preflight_diagnostic(exc, scan_root)
     except (OSError, ValueError, RuntimeError) as exc:
         cfg = EnvAuditorConfig()
-        config_error = exc
+        location = (
+            _project_path(config_path, scan_root)
+            if isinstance(exc, OSError) and config_path is not None
+            else "."
+        )
+        preflight_diagnostic = _preflight_diagnostic(exc, scan_root, location)
 
     merged = merge_cli_into_config(
         cfg,
@@ -257,7 +315,7 @@ def _build_config(
         strict=args.strict or None,
         output_format=getattr(args, "output_format", None),
     )
-    return merged, config_error
+    return merged, preflight_diagnostic
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -271,7 +329,7 @@ def _run_audit(
     use_color: bool,
     *,
     input_path_error: Exception | None = None,
-    access_error: Exception | None = None,
+    preflight_diagnostic: ScanDiagnostic | None = None,
 ) -> tuple[int, str]:
     """Execute the full audit pipeline.
 
@@ -281,19 +339,20 @@ def _run_audit(
         cfg: Merged configuration.
         use_color: Whether to emit ANSI color codes in text output.
         input_path_error: Resolution failure for the scan root, if any.
-        access_error: Filesystem access or resolution failure during config
-            or env-file discovery before scanning, if any.
+        preflight_diagnostic: Structured diagnostic for a config or input path
+            failure before scanning, if any.
 
     Returns:
         ``(exit_code, rendered_output)`` tuple.
     """
     env_paths: list[Path] = []
     extra_exclude: list[Path] = []
-    if input_path_error is None and access_error is None:
+    preflight = preflight_diagnostic
+    if input_path_error is None and preflight is None:
         try:
             env_paths = _resolve_env_files(cfg.env_files, scan_root)
         except (OSError, ValueError, RuntimeError) as exc:
-            access_error = exc
+            preflight = _preflight_diagnostic(exc, scan_root)
         else:
             if not env_paths:
                 print(
@@ -306,23 +365,28 @@ def _run_audit(
                 try:
                     extra_exclude = _resolve_exclude_dirs(cfg.exclude_dirs, scan_root)
                 except (OSError, ValueError, RuntimeError) as exc:
-                    access_error = exc
+                    preflight = _preflight_diagnostic(exc, scan_root)
 
     parsed_env = parse_env_files([])
-    if input_path_error is None and access_error is None:
-        env_read_errors: list[OSError] = []
+    if input_path_error is None and preflight is None:
+        env_read_errors: list[tuple[Path, OSError]] = []
         parsed_env = parse_env_files(
             env_paths,
-            on_read_error=lambda _path, exc: env_read_errors.append(exc),
+            on_read_error=lambda path, exc: env_read_errors.append((path, exc)),
         )
         if env_read_errors:
-            access_error = env_read_errors[0]
+            error_path, error = env_read_errors[0]
+            preflight = _preflight_diagnostic(
+                error,
+                scan_root,
+                _project_path(error_path, scan_root),
+            )
 
     scan_result = scan_directory(
         scan_root,
         extra_exclude=extra_exclude or None,
         input_path_error=input_path_error,
-        access_error=access_error,
+        preflight_diagnostic=preflight,
     )
     for diagnostic in scan_result.diagnostics:
         print(
@@ -376,14 +440,14 @@ def main(argv: list[str] | None = None) -> None:
     use_color = (not args.no_color) and supports_color()
 
     scan_root, input_path_error = _resolve_scan_root(args.path)
-    cfg, config_error = _build_config(args, scan_root)
+    cfg, config_diagnostic = _build_config(args, scan_root)
 
     exit_code, output = _run_audit(
         scan_root,
         cfg,
         use_color,
         input_path_error=input_path_error,
-        access_error=config_error,
+        preflight_diagnostic=config_diagnostic,
     )
     print(output)
     sys.exit(exit_code)

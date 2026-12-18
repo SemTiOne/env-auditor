@@ -157,7 +157,7 @@ def sanitize_raw(text: str) -> str:
     return _ANSI_AND_CTRL_RE.sub("", text)
 
 
-def _input_access_diagnostic(exc: Exception) -> ScanDiagnostic:
+def _input_access_diagnostic(exc: Exception, path: str = ".") -> ScanDiagnostic:
     """Build an INPUT_PATH_INVALID diagnostic for a filesystem access failure."""
     message = (
         f"cannot access input path: {_error_reason(exc)}"
@@ -167,7 +167,7 @@ def _input_access_diagnostic(exc: Exception) -> ScanDiagnostic:
     return ScanDiagnostic(
         code=DiagnosticCode.INPUT_PATH_INVALID,
         severity="error",
-        path=".",
+        path=path,
         line=None,
         message=message,
     )
@@ -178,7 +178,7 @@ def scan_directory(
     extra_exclude: list[Path] | None = None,
     *,
     input_path_error: Exception | None = None,
-    access_error: Exception | None = None,
+    preflight_diagnostic: ScanDiagnostic | None = None,
 ) -> ScanResult:
     """Walk *root* recursively and extract all env var references.
 
@@ -200,9 +200,9 @@ def scan_directory(
         extra_exclude: Additional resolved absolute paths to exclude.
         input_path_error: Resolution failure from the caller. When provided,
             it is reported as INPUT_PATH_INVALID without accessing *root*.
-        access_error: Filesystem access or resolution failure during config or
-            env-file discovery. When provided, it is reported as
-            INPUT_PATH_INVALID without accessing *root*.
+        preflight_diagnostic: Structured diagnostic from the caller for a
+            config or input path failure before scanning. When provided, it is
+            included in the result without accessing *root*.
 
     Returns:
         ScanResult containing references, dynamic refs, and diagnostics for
@@ -237,8 +237,8 @@ def scan_directory(
         )
         return result
 
-    if access_error is not None:
-        result.diagnostics.append(_input_access_diagnostic(access_error))
+    if preflight_diagnostic is not None:
+        result.diagnostics.append(preflight_diagnostic)
         return result
 
     try:
@@ -262,7 +262,7 @@ def scan_directory(
     try:
         gitignore_dirs, gitignore_diagnostic = _load_gitignore_dirs(root)
     except (OSError, ValueError) as exc:
-        result.diagnostics.append(_input_access_diagnostic(exc))
+        result.diagnostics.append(_input_access_diagnostic(exc, ".gitignore"))
         return result
     excluded_names.update(gitignore_dirs)
 
@@ -491,9 +491,13 @@ def _load_gitignore_dirs(root: Path) -> tuple[set[str], ScanDiagnostic | None]:
     """
     gitignore = root / ".gitignore"
     names: set[str] = set()
-    if not gitignore.is_file():
+    try:
+        st = gitignore.stat()
+    except (FileNotFoundError, NotADirectoryError):
         return names, None
-    if gitignore.stat().st_size > AUX_FILE_SIZE_LIMIT:
+    if not stat.S_ISREG(st.st_mode):
+        return names, None
+    if st.st_size > AUX_FILE_SIZE_LIMIT:
         diagnostic = ScanDiagnostic(
             code=DiagnosticCode.GITIGNORE_TOO_LARGE,
             severity="warning",
