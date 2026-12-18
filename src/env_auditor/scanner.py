@@ -157,11 +157,28 @@ def sanitize_raw(text: str) -> str:
     return _ANSI_AND_CTRL_RE.sub("", text)
 
 
+def _input_access_diagnostic(exc: Exception) -> ScanDiagnostic:
+    """Build an INPUT_PATH_INVALID diagnostic for a filesystem access failure."""
+    message = (
+        f"cannot access input path: {_error_reason(exc)}"
+        if isinstance(exc, OSError)
+        else "cannot resolve input path"
+    )
+    return ScanDiagnostic(
+        code=DiagnosticCode.INPUT_PATH_INVALID,
+        severity="error",
+        path=".",
+        line=None,
+        message=message,
+    )
+
+
 def scan_directory(
     root: Path,
     extra_exclude: list[Path] | None = None,
     *,
     input_path_error: Exception | None = None,
+    access_error: Exception | None = None,
 ) -> ScanResult:
     """Walk *root* recursively and extract all env var references.
 
@@ -183,6 +200,9 @@ def scan_directory(
         extra_exclude: Additional resolved absolute paths to exclude.
         input_path_error: Resolution failure from the caller. When provided,
             it is reported as INPUT_PATH_INVALID without accessing *root*.
+        access_error: Filesystem access or resolution failure during config or
+            env-file discovery. When provided, it is reported as
+            INPUT_PATH_INVALID without accessing *root*.
 
     Returns:
         ScanResult containing references, dynamic refs, and diagnostics for
@@ -217,18 +237,14 @@ def scan_directory(
         )
         return result
 
+    if access_error is not None:
+        result.diagnostics.append(_input_access_diagnostic(access_error))
+        return result
+
     try:
         root_mode = root.stat().st_mode
-    except OSError as exc:
-        result.diagnostics.append(
-            ScanDiagnostic(
-                code=DiagnosticCode.INPUT_PATH_INVALID,
-                severity="error",
-                path=".",
-                line=None,
-                message=f"cannot access input path: {_error_reason(exc)}",
-            )
-        )
+    except (OSError, ValueError) as exc:
+        result.diagnostics.append(_input_access_diagnostic(exc))
         return result
 
     if not stat.S_ISDIR(root_mode):
@@ -243,7 +259,11 @@ def scan_directory(
         )
         return result
 
-    gitignore_dirs, gitignore_diagnostic = _load_gitignore_dirs(root)
+    try:
+        gitignore_dirs, gitignore_diagnostic = _load_gitignore_dirs(root)
+    except (OSError, ValueError) as exc:
+        result.diagnostics.append(_input_access_diagnostic(exc))
+        return result
     excluded_names.update(gitignore_dirs)
 
     if gitignore_diagnostic is not None:
@@ -473,28 +493,23 @@ def _load_gitignore_dirs(root: Path) -> tuple[set[str], ScanDiagnostic | None]:
     names: set[str] = set()
     if not gitignore.is_file():
         return names, None
-    try:
-        if gitignore.stat().st_size > AUX_FILE_SIZE_LIMIT:
-            diagnostic = ScanDiagnostic(
-                code=DiagnosticCode.GITIGNORE_TOO_LARGE,
-                severity="warning",
-                path=".gitignore",
-                line=None,
-                message=(
-                    f".gitignore exceeds {AUX_FILE_SIZE_LIMIT // 1024} KB, "
-                    "skipping gitignore parsing"
-                ),
-            )
-            return names, diagnostic
-        for line in gitignore.read_text(
-            encoding="utf-8", errors="replace"
-        ).splitlines():
-            line = line.strip()
-            if not line or line.startswith(("#", "!")):
-                continue
-            line = line.rstrip("/")
-            if "/" not in line and "*" not in line:
-                names.add(line)
-    except OSError:
-        pass
+    if gitignore.stat().st_size > AUX_FILE_SIZE_LIMIT:
+        diagnostic = ScanDiagnostic(
+            code=DiagnosticCode.GITIGNORE_TOO_LARGE,
+            severity="warning",
+            path=".gitignore",
+            line=None,
+            message=(
+                f".gitignore exceeds {AUX_FILE_SIZE_LIMIT // 1024} KB, "
+                "skipping gitignore parsing"
+            ),
+        )
+        return names, diagnostic
+    for line in gitignore.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", "!")):
+            continue
+        line = line.rstrip("/")
+        if "/" not in line and "*" not in line:
+            names.add(line)
     return names, None

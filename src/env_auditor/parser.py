@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,7 +37,11 @@ class ParsedEnvFile:
         return frozenset(k for k, v in self.keys_with_values.items() if v == "")
 
 
-def parse_env_file(path: Path) -> ParsedEnvFile | None:
+def parse_env_file(
+    path: Path,
+    *,
+    on_read_error: Callable[[Path, OSError], None] | None = None,
+) -> ParsedEnvFile | None:
     """Parse a dotenv-format file and return its keys.
 
     Sensitive value protection: values are stored only to detect emptiness.
@@ -53,14 +58,19 @@ def parse_env_file(path: Path) -> ParsedEnvFile | None:
 
     Args:
         path: Absolute path to the env file.
+        on_read_error: Optional callback invoked with ``(path, exc)`` when the
+            file cannot be read. When omitted, a warning is printed to stderr.
 
     Returns:
         ParsedEnvFile on success, None if the file cannot be read.
     """
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
-    except (OSError, PermissionError) as exc:
-        print(f"env-auditor: warning: cannot read {path}: {exc}", file=sys.stderr)
+    except OSError as exc:
+        if on_read_error is not None:
+            on_read_error(path, exc)
+        else:
+            print(f"env-auditor: warning: cannot read {path}: {exc}", file=sys.stderr)
         return None
 
     result = ParsedEnvFile(path=path)
@@ -104,20 +114,26 @@ def parse_env_file(path: Path) -> ParsedEnvFile | None:
     return result
 
 
-def parse_env_files(paths: list[Path]) -> ParsedEnvFile:
+def parse_env_files(
+    paths: list[Path],
+    *,
+    on_read_error: Callable[[Path, OSError], None] | None = None,
+) -> ParsedEnvFile:
     """Parse multiple env files and return a merged result (union of all keys).
 
     For keys that appear in multiple files, the last file's value wins.
 
     Args:
         paths: Ordered list of env file paths to parse.
+        on_read_error: Optional callback forwarded to :func:`parse_env_file`
+            when a file cannot be read.
 
     Returns:
         Merged ParsedEnvFile. If *paths* is empty, returns an empty result.
     """
     merged = ParsedEnvFile(path=Path("(merged)"))
     for p in paths:
-        parsed = parse_env_file(p)
+        parsed = parse_env_file(p, on_read_error=on_read_error)
         if parsed is not None:
             merged.keys_with_values.update(parsed.keys_with_values)
     return merged

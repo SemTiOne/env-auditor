@@ -146,16 +146,17 @@ def _resolve_env_files(raw_files: list[str], scan_root: Path) -> list[Path]:
 
     Returns:
         List of resolved Paths for files that exist.
+
+    Raises:
+        OSError, ValueError, RuntimeError: If a path cannot be resolved.
+            Callers report these as incomplete-scan diagnostics.
     """
     paths: list[Path] = []
     for raw in raw_files:
         p = Path(raw)
         if not p.is_absolute():
             p = scan_root / p
-        try:
-            resolved = p.resolve()
-        except (OSError, ValueError) as exc:
-            _die(f"Invalid env file path '{raw}': {exc}")
+        resolved = p.resolve()
         if not resolved.exists():
             print(
                 f"env-auditor: warning: env file not found: {resolved}",
@@ -181,6 +182,10 @@ def _resolve_exclude_dirs(raw_dirs: list[str], scan_root: Path) -> list[Path]:
 
     Returns:
         List of resolved absolute Paths within scan_root.
+
+    Raises:
+        OSError, ValueError, RuntimeError: If a path cannot be resolved.
+            Callers report these as incomplete-scan diagnostics.
     """
     resolved_list: list[Path] = []
     for raw in raw_dirs:
@@ -189,10 +194,7 @@ def _resolve_exclude_dirs(raw_dirs: list[str], scan_root: Path) -> list[Path]:
         p = Path(raw_safe)
         if not p.is_absolute():
             p = scan_root / p
-        try:
-            resolved = p.resolve()
-        except (OSError, ValueError) as exc:
-            _die(f"Invalid exclude path '{raw_safe}': {exc}")
+        resolved = p.resolve()
         try:
             resolved.relative_to(scan_root)
         except ValueError:
@@ -216,7 +218,9 @@ def _die(msg: str) -> NoReturn:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-def _build_config(args: argparse.Namespace, scan_root: Path) -> EnvAuditorConfig:
+def _build_config(
+    args: argparse.Namespace, scan_root: Path
+) -> tuple[EnvAuditorConfig, Exception | None]:
     """Load config file and apply CLI overrides on top.
 
     Config file is auto-discovered in scan_root unless ``--config`` is given.
@@ -227,17 +231,24 @@ def _build_config(args: argparse.Namespace, scan_root: Path) -> EnvAuditorConfig
         scan_root: Resolved scan root.
 
     Returns:
-        Final merged EnvAuditorConfig.
+        Final merged EnvAuditorConfig and a filesystem access or resolution
+        error when config discovery could not complete. Such errors fall back
+        to defaults so the audit pipeline can still render an INCOMPLETE report.
     """
-    if args.config:
-        config_path = Path(args.config).resolve()
-        if not config_path.is_file():
-            _die(f"Config file not found: {config_path}")
-        cfg = load_config_from_file(config_path)
-    else:
-        cfg = load_config(scan_root)
+    config_error: Exception | None = None
+    try:
+        if args.config:
+            config_path = Path(args.config).resolve()
+            if not config_path.is_file():
+                _die(f"Config file not found: {config_path}")
+            cfg = load_config_from_file(config_path)
+        else:
+            cfg = load_config(scan_root)
+    except (OSError, ValueError, RuntimeError) as exc:
+        cfg = EnvAuditorConfig()
+        config_error = exc
 
-    return merge_cli_into_config(
+    merged = merge_cli_into_config(
         cfg,
         env_files=args.env_files,
         exclude_dirs=args.exclude_dirs,
@@ -246,6 +257,7 @@ def _build_config(args: argparse.Namespace, scan_root: Path) -> EnvAuditorConfig
         strict=args.strict or None,
         output_format=getattr(args, "output_format", None),
     )
+    return merged, config_error
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -259,6 +271,7 @@ def _run_audit(
     use_color: bool,
     *,
     input_path_error: Exception | None = None,
+    access_error: Exception | None = None,
 ) -> tuple[int, str]:
     """Execute the full audit pipeline.
 
@@ -268,28 +281,48 @@ def _run_audit(
         cfg: Merged configuration.
         use_color: Whether to emit ANSI color codes in text output.
         input_path_error: Resolution failure for the scan root, if any.
+        access_error: Filesystem access or resolution failure during config
+            or env-file discovery before scanning, if any.
 
     Returns:
         ``(exit_code, rendered_output)`` tuple.
     """
     env_paths: list[Path] = []
     extra_exclude: list[Path] = []
-    if input_path_error is None:
-        env_paths = _resolve_env_files(cfg.env_files, scan_root)
-        if not env_paths:
-            print(
-                "env-auditor: warning: no env files found; "
-                "all code references will be reported as undocumented.",
-                file=sys.stderr,
-            )
+    if input_path_error is None and access_error is None:
+        try:
+            env_paths = _resolve_env_files(cfg.env_files, scan_root)
+        except (OSError, ValueError, RuntimeError) as exc:
+            access_error = exc
+        else:
+            if not env_paths:
+                print(
+                    "env-auditor: warning: no env files found; "
+                    "all code references will be reported as undocumented.",
+                    file=sys.stderr,
+                )
 
-        if cfg.exclude_dirs:
-            extra_exclude = _resolve_exclude_dirs(cfg.exclude_dirs, scan_root)
+            if cfg.exclude_dirs:
+                try:
+                    extra_exclude = _resolve_exclude_dirs(cfg.exclude_dirs, scan_root)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    access_error = exc
+
+    parsed_env = parse_env_files([])
+    if input_path_error is None and access_error is None:
+        env_read_errors: list[OSError] = []
+        parsed_env = parse_env_files(
+            env_paths,
+            on_read_error=lambda _path, exc: env_read_errors.append(exc),
+        )
+        if env_read_errors:
+            access_error = env_read_errors[0]
 
     scan_result = scan_directory(
         scan_root,
         extra_exclude=extra_exclude or None,
         input_path_error=input_path_error,
+        access_error=access_error,
     )
     for diagnostic in scan_result.diagnostics:
         print(
@@ -297,7 +330,6 @@ def _run_audit(
             file=sys.stderr,
         )
 
-    parsed_env = parse_env_files(env_paths)
     result = evaluate_audit(cfg, scan_result, parsed_env)
 
     fmt = cfg.output_format or "text"
@@ -344,10 +376,14 @@ def main(argv: list[str] | None = None) -> None:
     use_color = (not args.no_color) and supports_color()
 
     scan_root, input_path_error = _resolve_scan_root(args.path)
-    cfg = _build_config(args, scan_root)
+    cfg, config_error = _build_config(args, scan_root)
 
     exit_code, output = _run_audit(
-        scan_root, cfg, use_color, input_path_error=input_path_error
+        scan_root,
+        cfg,
+        use_color,
+        input_path_error=input_path_error,
+        access_error=config_error,
     )
     print(output)
     sys.exit(exit_code)
