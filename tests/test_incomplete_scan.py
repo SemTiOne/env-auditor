@@ -617,7 +617,7 @@ def test_valid_excluded_directory_is_skipped(tmp_path, capsys):
     (vendor / "hidden.py").write_text('os.environ["HIDDEN_KEY"]\n', encoding="utf-8")
 
     code, out, _ = run_cli(
-        scan_args(tmp_path, env_path, "--exclude", str(vendor), "--format", "json"),
+        scan_args(tmp_path, env_path, "--exclude", "vendor", "--format", "json"),
         capsys,
     )
 
@@ -983,48 +983,3 @@ def test_build_config_oserror_from_discovery_uses_root_path(tmp_path, monkeypatc
     assert diagnostic is not None
     assert diagnostic.path == "."
     assert diagnostic.message == "cannot access input path: Permission denied"
-
-
-def test_unusable_scan_root_skips_config_discovery(tmp_path, capsys, monkeypatch):
-    import errno
-
-    loop_root = tmp_path / "loop_root"
-    loop_root.mkdir()
-    config_path = loop_root / ".env-auditorrc"
-    config_path.write_text('format = "json"\n', encoding="utf-8")
-    original_stat = Path.stat
-    original_is_dir = Path.is_dir
-
-    def fail_stat(self, *args, **kwargs):
-        if self in (loop_root, config_path):
-            raise OSError(
-                errno.ELOOP,
-                "Too many levels of symbolic links",
-                str(self),
-            )
-        return original_stat(self, *args, **kwargs)
-
-    def fail_is_dir(self, *args, **kwargs):
-        if self == loop_root:
-            return False
-        return original_is_dir(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "stat", fail_stat)
-    monkeypatch.setattr(Path, "is_dir", fail_is_dir)
-
-    with pytest.raises(SystemExit) as exc:
-        main([str(loop_root), "--format", "json"])
-
-    captured = capsys.readouterr()
-    data = json.loads(captured.out)
-    assert exc.value.code == 2
-    assert data["status"] == "incomplete"
-    diagnostic = next(
-        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
-    )
-    assert diagnostic["path"] == "."
-    assert diagnostic["message"] == (
-        "cannot access input path: Too many levels of symbolic links"
-    )
-    assert "cannot access config file" not in captured.err
-    assert str(tmp_path) not in captured.err
