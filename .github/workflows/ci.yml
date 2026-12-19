@@ -51,7 +51,7 @@ jobs:
 
       - name: Run tests with coverage
         run: |
-          pytest --cov=env_auditor --cov-report=term-missing --cov-report=xml --cov-fail-under=85 --junitxml=junit.xml -o junit_family=legacy
+          pytest --cov=env_auditor --cov-report=term-missing --cov-report=xml --cov-fail-under=100 --junitxml=junit.xml -o junit_family=legacy
 
       - name: Upload coverage to Codecov
         if: matrix.python-version == '3.12' && matrix.os == 'ubuntu-latest'

@@ -704,3 +704,98 @@ def test_very_long_line_skipped(tmp_path):
     result = scan_directory(tmp_path)
     # NORMAL_KEY on a normal line should still be found
     assert "NORMAL_KEY" in result.all_keys
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Coverage: deterministic symlink, validation, and path helpers
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_symlink_branches_skip_dir_and_file_without_os_symlinks(tmp_path, monkeypatch):
+    import env_auditor.scanner as sc
+
+    make_file(tmp_path / "linked_dir" / "secret.py", 'os.environ["LINKED_DIR"]\n')
+    make_file(tmp_path / "link.py", 'os.environ["LINKED_FILE"]\n')
+    make_file(tmp_path / "visible.py", 'os.environ["VISIBLE_KEY"]\n')
+    original_is_symlink = sc._is_symlink
+
+    def fake_is_symlink(path):
+        if path.name in {"linked_dir", "link.py"}:
+            return True
+        return original_is_symlink(path)
+
+    monkeypatch.setattr(sc, "_is_symlink", fake_is_symlink)
+    result = scan_directory(tmp_path)
+
+    assert result.symlinks_ignored == 2
+    assert "VISIBLE_KEY" in result.all_keys
+    assert "LINKED_DIR" not in result.all_keys
+    assert "LINKED_FILE" not in result.all_keys
+
+
+def test_static_pattern_invalid_var_key_is_skipped(tmp_path, monkeypatch):
+    import re
+
+    import env_auditor.scanner as sc
+    from env_auditor.patterns import LanguagePattern
+
+    pattern = LanguagePattern(
+        name="Test",
+        extensions=[".py"],
+        static_patterns=[re.compile(r"KEY=([^ ]+)")],
+    )
+    monkeypatch.setitem(sc.EXTENSION_MAP, ".py", [pattern])
+    make_file(tmp_path / "app.py", "KEY=bad-key KEY=GOOD_KEY\n")
+
+    result = scan_directory(tmp_path)
+
+    assert "GOOD_KEY" in result.all_keys
+    assert "bad-key" not in result.all_keys
+
+
+def test_shell_noise_keys_are_skipped(tmp_path):
+    make_file(tmp_path / "deploy.sh", "echo $PATH ${HOME} $APP_KEY\n")
+
+    result = scan_directory(tmp_path)
+
+    assert "APP_KEY" in result.all_keys
+    assert "PATH" not in result.all_keys
+    assert "HOME" not in result.all_keys
+
+
+def test_occurrences_are_capped_per_key(tmp_path):
+    import env_auditor.scanner as sc
+
+    lines = 'os.environ["REPEAT_KEY"]\n' * (sc.MAX_OCCURRENCES_PER_KEY + 1)
+    make_file(tmp_path / "app.py", lines)
+
+    result = scan_directory(tmp_path)
+
+    assert len(result.references["REPEAT_KEY"]) == sc.MAX_OCCURRENCES_PER_KEY
+
+
+def test_rel_outside_root_returns_absolute_path(tmp_path):
+    import env_auditor.scanner as sc
+
+    outside = tmp_path.parent / "outside.py"
+    assert sc._rel(outside, tmp_path) == str(outside)
+
+
+def test_is_symlink_oserror_returns_false(tmp_path, monkeypatch):
+    import env_auditor.scanner as sc
+
+    def raise_oserror(self):
+        raise OSError("denied")
+
+    monkeypatch.setattr(Path, "is_symlink", raise_oserror)
+    assert sc._is_symlink(tmp_path / "link.py") is False
+
+
+def test_gitignore_directory_is_ignored(tmp_path):
+    (tmp_path / ".gitignore").mkdir()
+    make_file(tmp_path / "app.py", 'os.environ["VISIBLE_KEY"]\n')
+
+    result = scan_directory(tmp_path)
+
+    assert result.diagnostics == []
+    assert "VISIBLE_KEY" in result.all_keys

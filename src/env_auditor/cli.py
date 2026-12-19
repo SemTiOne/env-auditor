@@ -286,7 +286,10 @@ def _preflight_diagnostic(
 
 
 def _build_config(
-    args: argparse.Namespace, scan_root: Path
+    args: argparse.Namespace,
+    scan_root: Path,
+    *,
+    root_usable: bool = True,
 ) -> tuple[EnvAuditorConfig, ScanDiagnostic | None]:
     """Load config file and apply CLI overrides on top.
 
@@ -296,6 +299,9 @@ def _build_config(
     Args:
         args: Parsed CLI arguments.
         scan_root: Resolved scan root.
+        root_usable: Whether scan_root resolved to an accessible directory.
+            When False, config files are skipped so the invalid scan root is
+            reported instead of a config failure inside it.
 
     Returns:
         Final merged EnvAuditorConfig and an INPUT_PATH_INVALID diagnostic when
@@ -308,18 +314,19 @@ def _build_config(
     config_path: Path | None = None
     raw_config_path: Path | None = None
     try:
-        if args.config:
-            raw_config_path = Path(args.config)
-            config_path = raw_config_path.resolve()
-            try:
-                mode = config_path.stat().st_mode
-            except (FileNotFoundError, NotADirectoryError):
-                _die(f"Config file not found: {config_path}")
-            if not S_ISREG(mode):
-                _die(f"Config file not found: {config_path}")
-            cfg = load_config_from_file(config_path)
-        else:
-            cfg = load_config(scan_root)
+        if root_usable:
+            if args.config:
+                raw_config_path = Path(args.config)
+                config_path = raw_config_path.resolve()
+                try:
+                    mode = config_path.stat().st_mode
+                except (FileNotFoundError, NotADirectoryError):
+                    _die(f"Config file not found: {config_path}")
+                if not S_ISREG(mode):
+                    _die(f"Config file not found: {config_path}")
+                cfg = load_config_from_file(config_path)
+            else:
+                cfg = load_config(scan_root)
     except ConfigError as exc:
         cfg = EnvAuditorConfig()
         preflight_diagnostic = _preflight_diagnostic(exc, scan_root)
@@ -355,6 +362,7 @@ def _run_audit(
     cfg: EnvAuditorConfig,
     use_color: bool,
     *,
+    root_usable: bool = True,
     input_path_error: Exception | None = None,
     preflight_diagnostic: ScanDiagnostic | None = None,
 ) -> tuple[int, str]:
@@ -365,6 +373,7 @@ def _run_audit(
             resolution failed.
         cfg: Merged configuration.
         use_color: Whether to emit ANSI color codes in text output.
+        root_usable: Whether scan_root resolved to an accessible directory.
         input_path_error: Resolution failure for the scan root, if any.
         preflight_diagnostic: Structured diagnostic for a config or input path
             failure before scanning, if any.
@@ -375,7 +384,7 @@ def _run_audit(
     env_paths: list[Path] = []
     extra_exclude: list[Path] = []
     preflight = preflight_diagnostic
-    if input_path_error is None and preflight is None:
+    if input_path_error is None and preflight is None and root_usable:
         try:
             env_paths = _resolve_env_files(cfg.env_files, scan_root)
         except (_InputPathError, OSError, ValueError, RuntimeError) as exc:
@@ -478,12 +487,14 @@ def main(argv: list[str] | None = None) -> None:
     use_color = (not args.no_color) and supports_color()
 
     scan_root, input_path_error = _resolve_scan_root(args.path)
-    cfg, config_diagnostic = _build_config(args, scan_root)
+    root_usable = input_path_error is None and scan_root.is_dir()
+    cfg, config_diagnostic = _build_config(args, scan_root, root_usable=root_usable)
 
     exit_code, output = _run_audit(
         scan_root,
         cfg,
         use_color,
+        root_usable=root_usable,
         input_path_error=input_path_error,
         preflight_diagnostic=config_diagnostic,
     )

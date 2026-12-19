@@ -276,6 +276,26 @@ def test_incomplete_with_ignore_stale_does_not_emit_stale_note():
     assert "note" not in data
 
 
+def test_text_output_notes_additional_occurrences():
+    scan = ScanResult()
+    scan.references["MANY"] = [
+        Occurrence(file="app.py", line=line) for line in range(1, 7)
+    ]
+    result = evaluate_audit(EnvAuditorConfig(), scan, env_with())
+
+    text = render_text(result, use_color=False)
+    assert "(+1 more)" in text
+
+
+def test_json_omits_missing_values_when_ignore_missing():
+    cfg = EnvAuditorConfig(ignore_missing=True)
+    result = evaluate_audit(cfg, scan_with(), env_with(EMPTY=""))
+
+    data = json.loads(render_json(result))
+    assert data["status"] == "pass"
+    assert "missing_values" not in data
+
+
 def test_reporters_order_diagnostics_deterministically():
     later = diagnostic_with(path="z.py", message="z")
     earlier = diagnostic_with(

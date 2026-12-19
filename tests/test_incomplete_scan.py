@@ -5,7 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from env_auditor.cli import main
+from env_auditor.cli import (
+    _build_config,
+    _build_parser,
+    _preflight_diagnostic,
+    _project_path,
+    _resolve_exclude_dirs,
+    main,
+)
 from env_auditor.config import CONFIG_FILE_SIZE_LIMIT
 from env_auditor.scanner import AUX_FILE_SIZE_LIMIT, FILE_SIZE_LIMIT, MAX_LINE_LENGTH
 
@@ -589,6 +596,37 @@ def test_missing_configured_env_file_warns_and_scan_continues(tmp_path, capsys):
     assert "missing.env" in err
 
 
+def test_all_env_files_missing_warns_and_reports_references_undocumented(
+    tmp_path, capsys
+):
+    (tmp_path / "app.py").write_text('os.environ["VISIBLE"]\n', encoding="utf-8")
+
+    code, out, err = run_cli([str(tmp_path), "--format", "json"], capsys)
+
+    data = json.loads(out)
+    assert code == 1
+    assert data["status"] == "fail"
+    assert [item["key"] for item in data["undocumented"]] == ["VISIBLE"]
+    assert "env-auditor: warning: no env files found" in err
+
+
+def test_valid_excluded_directory_is_skipped(tmp_path, capsys):
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    (vendor / "hidden.py").write_text('os.environ["HIDDEN_KEY"]\n', encoding="utf-8")
+
+    code, out, _ = run_cli(
+        scan_args(tmp_path, env_path, "--exclude", str(vendor), "--format", "json"),
+        capsys,
+    )
+
+    data = json.loads(out)
+    assert code == 0
+    assert data["status"] == "pass"
+    assert "HIDDEN_KEY" not in out
+
+
 def test_unreadable_env_file_makes_scan_incomplete(tmp_path, capsys, monkeypatch):
     env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
     original_read_text = Path.read_text
@@ -880,3 +918,113 @@ def test_env_path_with_embedded_nul_is_incomplete(tmp_path, capsys):
     assert "env-auditor: error:" in err
     assert "Traceback" not in err
     assert "PASS" not in out
+
+
+def test_env_path_directory_is_rejected(tmp_path, capsys):
+    write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    env_dir = tmp_path / "envdir"
+    env_dir.mkdir()
+
+    with pytest.raises(SystemExit) as exc:
+        main([str(tmp_path), "--env", str(env_dir), "--format", "json"])
+
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "env-auditor: error: Env path is not a file:" in err
+    assert "envdir" in err
+
+
+def test_explicit_config_directory_is_rejected(tmp_path, capsys):
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    config_dir = tmp_path / "config_dir"
+    config_dir.mkdir()
+
+    with pytest.raises(SystemExit) as exc:
+        main(scan_args(tmp_path, env_path, "--config", str(config_dir)))
+
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "Config file not found:" in err
+    assert "config_dir" in err
+
+
+def test_resolve_exclude_dirs_empty_list(tmp_path):
+    assert _resolve_exclude_dirs([], tmp_path) == []
+
+
+def test_project_path_outside_root_uses_basename(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside.toml"
+
+    assert _project_path(outside, root) == "outside.toml"
+    assert _project_path(Path(outside.anchor), root) == "."
+
+
+def test_preflight_oserror_without_filename_uses_root_path(tmp_path):
+    diagnostic = _preflight_diagnostic(OSError(13, "Permission denied"), tmp_path)
+
+    assert diagnostic.path == "."
+    assert diagnostic.message == "cannot access input path: Permission denied"
+
+
+def test_build_config_oserror_from_discovery_uses_root_path(tmp_path, monkeypatch):
+    import env_auditor.cli as cli_module
+
+    def fail_load(root):
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(cli_module, "load_config", fail_load)
+    args = _build_parser().parse_args([str(tmp_path)])
+
+    cfg, diagnostic = _build_config(args, tmp_path)
+
+    assert cfg.env_files == [".env.example"]
+    assert diagnostic is not None
+    assert diagnostic.path == "."
+    assert diagnostic.message == "cannot access input path: Permission denied"
+
+
+def test_unusable_scan_root_skips_config_discovery(tmp_path, capsys, monkeypatch):
+    import errno
+
+    loop_root = tmp_path / "loop_root"
+    loop_root.mkdir()
+    config_path = loop_root / ".env-auditorrc"
+    config_path.write_text('format = "json"\n', encoding="utf-8")
+    original_stat = Path.stat
+    original_is_dir = Path.is_dir
+
+    def fail_stat(self, *args, **kwargs):
+        if self in (loop_root, config_path):
+            raise OSError(
+                errno.ELOOP,
+                "Too many levels of symbolic links",
+                str(self),
+            )
+        return original_stat(self, *args, **kwargs)
+
+    def fail_is_dir(self, *args, **kwargs):
+        if self == loop_root:
+            return False
+        return original_is_dir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fail_stat)
+    monkeypatch.setattr(Path, "is_dir", fail_is_dir)
+
+    with pytest.raises(SystemExit) as exc:
+        main([str(loop_root), "--format", "json"])
+
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert exc.value.code == 2
+    assert data["status"] == "incomplete"
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert diagnostic["path"] == "."
+    assert diagnostic["message"] == (
+        "cannot access input path: Too many levels of symbolic links"
+    )
+    assert "cannot access config file" not in captured.err
+    assert str(tmp_path) not in captured.err

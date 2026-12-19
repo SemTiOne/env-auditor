@@ -15,11 +15,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Missing env files remain a warning-and-skip condition: the file is ignored, remaining env files are still audited, and an empty env set reports all code references as undocumented.
 - Unreadable, malformed, or oversized config files now produce a structured `INPUT_PATH_INVALID` diagnostic and an incomplete report instead of warning and falling back to defaults.
 - CLI stderr lines now use the diagnostic severity (`error` or `warning`) instead of labeling every diagnostic as a warning.
+- CI now enforces 100% line and branch coverage instead of 85%.
 - macOS CI runs only Python 3.10 and 3.14; Python 3.11–3.13 remain covered on Linux and Windows.
 
 ### Fixed
 - Skipped supported files or overlong supported lines, unreadable or undecodable files, and traversal errors could previously produce `PASS` with exit code `0`; they now produce `INCOMPLETE` with exit code `2`. Invalid or unresolvable scan roots now produce a structured `INPUT_PATH_INVALID` diagnostic and an `INCOMPLETE` report instead of exiting or raising before the report is rendered.
 - Preflight input-path failures no longer combine partially parsed env data with an unscanned source tree, so incomplete reports do not show unproven stale, missing-value, or required-key findings. Resolution diagnostics for config, env files, and excludes now retain the project-relative input path instead of `"."`.
+- Config auto-discovery is skipped when the scan root is not an accessible directory, so invalid or cyclic symlink scan roots report the input-path failure instead of a config-file error.
 - The 1 MB file-size limit now applies only to supported source files. Unsupported files such as images, archives, and lockfiles are ignored before the size check and no longer produce a misleading size warning.
 
 ## [0.2.0] - 2026-07-15
