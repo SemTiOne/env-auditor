@@ -522,17 +522,47 @@ def test_scan_root_permission_error_is_incomplete(tmp_path, capsys, monkeypatch)
     env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
     scan_root = tmp_path.resolve()
     deny_path_access(monkeypatch, scan_root)
-    original_is_dir = Path.is_dir
-
-    def deny_is_dir(self, *args, **kwargs):
-        if self == scan_root:
-            # Simulate Python < 3.14 letting PermissionError escape is_dir().
-            raise PermissionError(13, "Permission denied", str(self))
-        return original_is_dir(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "is_dir", deny_is_dir)
 
     code, out, err = run_cli(scan_args(tmp_path, env_path, "--format", "json"), capsys)
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert diagnostic["severity"] == "error"
+    assert diagnostic["path"] == "."
+    assert diagnostic["line"] is None
+    assert diagnostic["message"] == "cannot access input path: Permission denied"
+    assert str(tmp_path) not in diagnostic["message"]
+    assert "env-auditor: error:" in err
+    assert "Traceback" not in err
+    assert "PASS" not in out
+
+
+def test_transient_scan_root_stat_failure_is_incomplete(tmp_path, capsys, monkeypatch):
+    (tmp_path / "app.py").write_text("# no env references\n", encoding="utf-8")
+    (tmp_path / ".env-auditorrc").write_text(
+        'required_keys = ["DATABASE_URL"]\n', encoding="utf-8"
+    )
+    scan_root = tmp_path.resolve()
+    original_stat = Path.stat
+    calls = 0
+
+    def fail_first_stat(self, *args, **kwargs):
+        nonlocal calls
+        if self == scan_root:
+            calls += 1
+            if calls == 1:
+                raise PermissionError(13, "Permission denied", str(self))
+        return original_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fail_first_stat)
+
+    code, out, err = run_cli([str(tmp_path), "--format", "json"], capsys)
 
     data = json.loads(out)
     assert code == 2

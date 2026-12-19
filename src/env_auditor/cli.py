@@ -150,16 +150,16 @@ def _resolve_scan_root(raw_path: str) -> tuple[Path, Exception | None]:
         return Path(raw_path), exc
 
 
-def _is_accessible_dir(path: Path) -> bool:
-    """Return True if *path* stats as a directory without raising.
+def _probe_scan_root(path: Path) -> tuple[bool, Exception | None]:
+    """Return whether *path* is a directory, plus any access error.
 
     ``Path.is_dir()`` lets permission errors propagate on Python < 3.14, so
-    check ``stat()`` directly and let the scanner report access failures.
+    check ``stat()`` directly and keep the exception for the report.
     """
     try:
-        return S_ISDIR(path.stat().st_mode)
-    except (OSError, ValueError):
-        return False
+        return S_ISDIR(path.stat().st_mode), None
+    except (OSError, ValueError) as exc:
+        return False, exc
 
 
 def _resolve_env_files(raw_files: list[str], scan_root: Path) -> list[Path]:
@@ -503,7 +503,14 @@ def main(argv: list[str] | None = None) -> None:
     use_color = (not args.no_color) and supports_color()
 
     scan_root, input_path_error = _resolve_scan_root(args.path)
-    root_usable = input_path_error is None and _is_accessible_dir(scan_root)
+    root_usable, root_error = (
+        _probe_scan_root(scan_root) if input_path_error is None else (False, None)
+    )
+    root_diagnostic = (
+        _preflight_diagnostic(root_error, scan_root, ".")
+        if root_error is not None
+        else None
+    )
     cfg, config_diagnostic = _build_config(args, scan_root, root_usable=root_usable)
 
     exit_code, output = _run_audit(
@@ -512,7 +519,7 @@ def main(argv: list[str] | None = None) -> None:
         use_color,
         root_usable=root_usable,
         input_path_error=input_path_error,
-        preflight_diagnostic=config_diagnostic,
+        preflight_diagnostic=root_diagnostic or config_diagnostic,
     )
     print(output)
     sys.exit(exit_code)
