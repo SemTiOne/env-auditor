@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from env_auditor import cli
 from env_auditor.cli import (
     _build_config,
     _build_parser,
@@ -550,17 +551,26 @@ def test_transient_scan_root_stat_failure_is_incomplete(tmp_path, capsys, monkey
     )
     scan_root = tmp_path.resolve()
     original_stat = Path.stat
-    calls = 0
+    original_resolve_scan_root = cli._resolve_scan_root
+    armed = False
 
-    def fail_first_stat(self, *args, **kwargs):
-        nonlocal calls
-        if self == scan_root:
-            calls += 1
-            if calls == 1:
-                raise PermissionError(13, "Permission denied", str(self))
+    def resolve_scan_root(raw_path):
+        nonlocal armed
+        result = original_resolve_scan_root(raw_path)
+        armed = True
+        return result
+
+    def fail_next_stat(self, *args, **kwargs):
+        nonlocal armed
+        if armed and self == scan_root:
+            armed = False
+            raise PermissionError(13, "Permission denied", str(self))
         return original_stat(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "stat", fail_first_stat)
+    # Arm only after resolution: Python < 3.13's Path.resolve(strict=False)
+    # calls Path.stat() internally and swallows non-loop OSErrors.
+    monkeypatch.setattr(cli, "_resolve_scan_root", resolve_scan_root)
+    monkeypatch.setattr(Path, "stat", fail_next_stat)
 
     code, out, err = run_cli([str(tmp_path), "--format", "json"], capsys)
 
