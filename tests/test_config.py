@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import sys
 import textwrap
 import types
@@ -283,8 +284,6 @@ def test_parse_toml_file_pyproject_via_fallback_parser(tmp_path, monkeypatch):
     imports to fail (simulating Python 3.10 without tomli installed) and
     confirm _parse_toml_file still finds [tool.env-auditor] through the
     fallback parser, rather than returning None and silently defaulting."""
-    import builtins
-
     real_import = builtins.__import__
 
     def blocking_import(name, *args, **kwargs):

@@ -297,7 +297,21 @@ def scan_directory(
             candidate = dirpath / dirname
             if dirname in excluded_names or candidate in excluded_abs:
                 continue
-            if _is_symlink(candidate):
+            try:
+                mode = _lstat_mode(candidate)
+            except OSError as exc:
+                path = _rel(candidate, root)
+                result.diagnostics.append(
+                    ScanDiagnostic(
+                        code=DiagnosticCode.TRAVERSAL_ERROR,
+                        severity="error",
+                        path=path,
+                        line=None,
+                        message=f"cannot traverse {path}: {_error_reason(exc)}",
+                    )
+                )
+                continue
+            if stat.S_ISLNK(mode):
                 result.symlinks_ignored += 1
                 continue
             kept_dirnames.append(dirname)
@@ -307,9 +321,42 @@ def scan_directory(
             filepath = dirpath / filename
             result.files_encountered += 1
 
+            try:
+                mode = _lstat_mode(filepath)
+            except OSError as exc:
+                path = _rel(filepath, root)
+                result.diagnostics.append(
+                    ScanDiagnostic(
+                        code=DiagnosticCode.FILE_UNREADABLE,
+                        severity="error",
+                        path=path,
+                        line=None,
+                        message=f"cannot inspect {path}: {_error_reason(exc)}",
+                    )
+                )
+                continue
+
             # Never follow symlinks
-            if _is_symlink(filepath):
+            if stat.S_ISLNK(mode):
                 result.symlinks_ignored += 1
+                continue
+
+            # os.walk treats entries whose is_dir() probe raised OSError as
+            # files. Never silently skip a directory returned in filenames.
+            if stat.S_ISDIR(mode):
+                path = _rel(filepath, root)
+                result.diagnostics.append(
+                    ScanDiagnostic(
+                        code=DiagnosticCode.TRAVERSAL_ERROR,
+                        severity="error",
+                        path=path,
+                        line=None,
+                        message=(
+                            f"cannot traverse {path}: "
+                            "directory was classified as a file"
+                        ),
+                    )
+                )
                 continue
 
             _scan_file(filepath, root, result)
@@ -468,12 +515,9 @@ def _get_patterns(filepath: Path) -> list[LanguagePattern]:
     return EXTENSION_MAP.get(filepath.suffix.lower(), [])
 
 
-def _is_symlink(path: Path) -> bool:
-    """Return True if *path* is a symlink. Never raises."""
-    try:
-        return path.is_symlink()
-    except OSError:
-        return False
+def _lstat_mode(path: Path) -> int:
+    """Return the lstat mode for *path*, raising OSError if it cannot be inspected."""
+    return os.lstat(path).st_mode
 
 
 def _load_gitignore_dirs(root: Path) -> tuple[set[str], ScanDiagnostic | None]:

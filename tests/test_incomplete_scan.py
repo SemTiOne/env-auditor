@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import builtins
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 from env_auditor import cli
+from env_auditor import config as config_module
+from env_auditor import scanner as sc
 from env_auditor.cli import (
     _build_config,
     _build_parser,
@@ -40,8 +44,6 @@ def scan_args(tmp_path: Path, env_path: Path, *extra: str) -> list[str]:
 
 def deny_file_reads(monkeypatch, target: Path) -> None:
     """Simulate a read permission error for *target* across TOML loaders."""
-    import builtins
-
     original_open = builtins.open
     original_read_text = Path.read_text
 
@@ -91,6 +93,71 @@ def deny_path_access(monkeypatch, target: Path) -> None:
     monkeypatch.setattr(Path, "stat", deny_stat)
     monkeypatch.setattr(Path, "exists", deny_exists)
     monkeypatch.setattr(Path, "is_file", deny_is_file)
+
+
+class _MisclassifiedDirEntry:
+    """DirEntry proxy whose directory probe fails like os.walk's is_dir()."""
+
+    def __init__(self, entry) -> None:
+        self._entry = entry
+
+    def is_dir(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", self._entry.path)
+
+    def __getattr__(self, name):
+        return getattr(self._entry, name)
+
+
+class _ScandirProxy:
+    """scandir proxy that makes one entry's is_dir() probe fail."""
+
+    def __init__(self, entries, fail_name: str) -> None:
+        self._entries = entries
+        self._fail_name = fail_name
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._entries.close()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        entry = next(self._entries)
+        if entry.name == self._fail_name:
+            return _MisclassifiedDirEntry(entry)
+        return entry
+
+    def close(self) -> None:
+        self._entries.close()
+
+
+def fail_entry_is_dir(monkeypatch, name: str) -> None:
+    """Make os.walk see a failing DirEntry.is_dir() for *name*."""
+    original_scandir = os.scandir
+
+    def fake_scandir(path="."):
+        return _ScandirProxy(original_scandir(path), name)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+
+
+def deny_lstat(monkeypatch, target: Path) -> None:
+    """Simulate an lstat permission error for *target* in the scanner."""
+    original_lstat = os.lstat
+
+    def fail_lstat(path, *args, **kwargs):
+        try:
+            candidate = Path(path)
+        except TypeError:
+            candidate = None
+        if candidate == target:
+            raise PermissionError(13, "Permission denied", str(path))
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", fail_lstat)
 
 
 def test_oversized_supported_file_makes_scan_incomplete(tmp_path, capsys):
@@ -208,7 +275,6 @@ def test_stat_failure_makes_scan_incomplete(tmp_path, capsys, monkeypatch):
 
 def test_traversal_error_makes_scan_incomplete(tmp_path, capsys, monkeypatch):
     env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
-    import env_auditor.scanner as sc
 
     def fake_walk(root, followlinks=False, onerror=None):
         if onerror is not None:
@@ -362,6 +428,84 @@ def test_file_as_scan_root_makes_scan_incomplete_with_structured_diagnostic(
     assert diagnostic["path"] == "."
     assert diagnostic["message"] == "input path is not a directory"
     assert "env-auditor: error:" in err
+
+
+def test_misclassified_directory_makes_scan_incomplete(tmp_path, capsys, monkeypatch):
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    restricted = tmp_path / "restricted"
+    restricted.mkdir()
+    (restricted / "hidden.py").write_text(
+        'os.environ["HIDDEN_KEY"]\n', encoding="utf-8"
+    )
+    fail_entry_is_dir(monkeypatch, "restricted")
+
+    code, out, _ = run_cli(scan_args(tmp_path, env_path, "--format", "json"), capsys)
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    diagnostic = next(d for d in data["diagnostics"] if d["code"] == "TRAVERSAL_ERROR")
+    assert diagnostic["severity"] == "error"
+    assert diagnostic["path"] == "restricted"
+    assert diagnostic["line"] is None
+    assert "cannot traverse restricted" in diagnostic["message"]
+    assert str(tmp_path) not in diagnostic["message"]
+    assert "HIDDEN_KEY" not in out
+    assert "PASS" not in out
+
+
+def test_file_lstat_failure_makes_scan_incomplete(tmp_path, capsys, monkeypatch):
+    env_path = write_project(
+        tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\nLOCKED=1\n"
+    )
+    locked = tmp_path / "locked.py"
+    locked.write_text('os.environ["LOCKED"]\n', encoding="utf-8")
+    deny_lstat(monkeypatch, locked)
+
+    code, out, _ = run_cli(scan_args(tmp_path, env_path, "--format", "json"), capsys)
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    diagnostic = next(d for d in data["diagnostics"] if d["code"] == "FILE_UNREADABLE")
+    assert diagnostic["severity"] == "error"
+    assert diagnostic["path"] == "locked.py"
+    assert diagnostic["line"] is None
+    assert "cannot inspect locked.py" in diagnostic["message"]
+    assert "Permission denied" in diagnostic["message"]
+    assert str(tmp_path) not in diagnostic["message"]
+    assert "PASS" not in out
+
+
+def test_directory_lstat_failure_is_not_traversed_and_incomplete(
+    tmp_path, capsys, monkeypatch
+):
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    linked = tmp_path / "linked_dir"
+    linked.mkdir()
+    (linked / "hidden.py").write_text('os.environ["HIDDEN_KEY"]\n', encoding="utf-8")
+    deny_lstat(monkeypatch, linked)
+
+    code, out, _ = run_cli(scan_args(tmp_path, env_path, "--format", "json"), capsys)
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    diagnostic = next(d for d in data["diagnostics"] if d["code"] == "TRAVERSAL_ERROR")
+    assert diagnostic["severity"] == "error"
+    assert diagnostic["path"] == "linked_dir"
+    assert diagnostic["line"] is None
+    assert "cannot traverse linked_dir" in diagnostic["message"]
+    assert "Permission denied" in diagnostic["message"]
+    assert data["undocumented"] == []
+    assert "HIDDEN_KEY" not in out
+    assert "PASS" not in out
 
 
 @pytest.mark.parametrize(
@@ -959,8 +1103,6 @@ def test_unreadable_config_makes_scan_incomplete(
 
 
 def test_malformed_config_makes_scan_incomplete(tmp_path, capsys, monkeypatch):
-    import env_auditor.config as config_module
-
     env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
     config_path = tmp_path / ".env-auditorrc"
     config_path.write_text('required_keys = ["MISSING"]\n', encoding="utf-8")
@@ -1094,12 +1236,10 @@ def test_preflight_oserror_without_filename_uses_root_path(tmp_path):
 
 
 def test_build_config_oserror_from_discovery_uses_root_path(tmp_path, monkeypatch):
-    import env_auditor.cli as cli_module
-
     def fail_load(root):
         raise OSError(13, "Permission denied")
 
-    monkeypatch.setattr(cli_module, "load_config", fail_load)
+    monkeypatch.setattr(cli, "load_config", fail_load)
     args = _build_parser().parse_args([str(tmp_path)])
 
     cfg, diagnostic = _build_config(args, tmp_path)

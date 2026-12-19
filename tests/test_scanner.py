@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import os
+import re
+import stat
+import sys
 from pathlib import Path
 
 import pytest
 
+from env_auditor import scanner as sc
 from env_auditor.models import DiagnosticCode
+from env_auditor.patterns import LanguagePattern
 from env_auditor.scanner import (
     AUX_FILE_SIZE_LIMIT,
     FILE_SIZE_LIMIT,
@@ -506,12 +512,9 @@ def test_symlink_dir_skipped(tmp_path):
 
 
 def test_unreadable_file_handled_gracefully(tmp_path):
-    import os as _os
-    import sys
-
     if sys.platform == "win32":
         pytest.skip("chmod file locking not reliable on Windows")
-    if hasattr(_os, "getuid") and _os.getuid() == 0:
+    if hasattr(os, "getuid") and os.getuid() == 0:
         pytest.skip("chmod restrictions do not apply to root")
     p = tmp_path / "locked.py"
     p.write_text('os.environ["LOCKED_KEY"]\n', encoding="utf-8")
@@ -547,8 +550,6 @@ def test_lowercase_names_ignored(tmp_path):
 
 def test_sample_project(tmp_path):
     """Integration test using the sample_project fixture."""
-    from pathlib import Path
-
     fixture = Path(__file__).parent / "fixtures" / "sample_project"
     if not fixture.exists():
         pytest.skip("sample_project fixture not found")
@@ -569,8 +570,6 @@ def test_sample_project(tmp_path):
 
 def test_nonexistent_file_stat_skipped(tmp_path, monkeypatch):
     """Files that disappear between walk and stat are reported, not fatal."""
-    import env_auditor.scanner as sc
-
     vanish = make_file(tmp_path / "vanish.py", 'os.environ["VANISH_KEY"]\n')
     make_file(tmp_path / "keep.py", 'os.environ["KEEP_KEY"]\n')
 
@@ -602,10 +601,6 @@ def test_nonexistent_file_stat_skipped(tmp_path, monkeypatch):
 
 def test_scan_file_unicode_error_handled(tmp_path, monkeypatch):
     """Decoding failures are skipped and recorded as invalid encoding."""
-    from pathlib import Path
-
-    import env_auditor.scanner as sc
-
     p = tmp_path / "bad.py"
     p.write_text('os.environ["GOOD_KEY"]\n', encoding="utf-8")
 
@@ -652,8 +647,6 @@ def test_invalid_encoding_records_diagnostic(tmp_path):
 
 
 def test_walk_error_records_diagnostic(tmp_path, monkeypatch):
-    import env_auditor.scanner as sc
-
     def fake_walk(root, followlinks=False, onerror=None):
         if onerror is not None:
             onerror(OSError(13, "Permission denied", str(tmp_path / "blocked")))
@@ -674,8 +667,6 @@ def test_walk_error_records_diagnostic(tmp_path, monkeypatch):
 
 
 def test_walk_error_without_filename_uses_scan_root(tmp_path, monkeypatch):
-    import env_auditor.scanner as sc
-
     def fake_walk(root, followlinks=False, onerror=None):
         if onerror is not None:
             onerror(OSError("walk failed"))
@@ -712,19 +703,17 @@ def test_very_long_line_skipped(tmp_path):
 
 
 def test_symlink_branches_skip_dir_and_file_without_os_symlinks(tmp_path, monkeypatch):
-    import env_auditor.scanner as sc
-
     make_file(tmp_path / "linked_dir" / "secret.py", 'os.environ["LINKED_DIR"]\n')
     make_file(tmp_path / "link.py", 'os.environ["LINKED_FILE"]\n')
     make_file(tmp_path / "visible.py", 'os.environ["VISIBLE_KEY"]\n')
-    original_is_symlink = sc._is_symlink
+    original_lstat_mode = sc._lstat_mode
 
-    def fake_is_symlink(path):
+    def fake_lstat_mode(path):
         if path.name in {"linked_dir", "link.py"}:
-            return True
-        return original_is_symlink(path)
+            return stat.S_IFLNK
+        return original_lstat_mode(path)
 
-    monkeypatch.setattr(sc, "_is_symlink", fake_is_symlink)
+    monkeypatch.setattr(sc, "_lstat_mode", fake_lstat_mode)
     result = scan_directory(tmp_path)
 
     assert result.symlinks_ignored == 2
@@ -734,11 +723,6 @@ def test_symlink_branches_skip_dir_and_file_without_os_symlinks(tmp_path, monkey
 
 
 def test_static_pattern_invalid_var_key_is_skipped(tmp_path, monkeypatch):
-    import re
-
-    import env_auditor.scanner as sc
-    from env_auditor.patterns import LanguagePattern
-
     pattern = LanguagePattern(
         name="Test",
         extensions=[".py"],
@@ -764,8 +748,6 @@ def test_shell_noise_keys_are_skipped(tmp_path):
 
 
 def test_occurrences_are_capped_per_key(tmp_path):
-    import env_auditor.scanner as sc
-
     lines = 'os.environ["REPEAT_KEY"]\n' * (sc.MAX_OCCURRENCES_PER_KEY + 1)
     make_file(tmp_path / "app.py", lines)
 
@@ -775,20 +757,54 @@ def test_occurrences_are_capped_per_key(tmp_path):
 
 
 def test_rel_outside_root_returns_absolute_path(tmp_path):
-    import env_auditor.scanner as sc
-
     outside = tmp_path.parent / "outside.py"
     assert sc._rel(outside, tmp_path) == str(outside)
 
 
-def test_is_symlink_oserror_returns_false(tmp_path, monkeypatch):
-    import env_auditor.scanner as sc
+def test_lstat_failure_on_file_entry_records_diagnostic(tmp_path, monkeypatch):
+    locked = make_file(tmp_path / "locked.py", 'os.environ["LOCKED_KEY"]\n')
+    original_lstat = sc.os.lstat
 
-    def raise_oserror(self):
-        raise OSError("denied")
+    def fail_lstat(path, *args, **kwargs):
+        if Path(path) == locked:
+            raise PermissionError(13, "Permission denied", str(path))
+        return original_lstat(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "is_symlink", raise_oserror)
-    assert sc._is_symlink(tmp_path / "link.py") is False
+    monkeypatch.setattr(sc.os, "lstat", fail_lstat)
+    result = scan_directory(tmp_path)
+
+    assert "LOCKED_KEY" not in result.all_keys
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.FILE_UNREADABLE
+    )
+    assert diagnostic.severity == "error"
+    assert diagnostic.path == "locked.py"
+    assert "cannot inspect locked.py" in diagnostic.message
+    assert "Permission denied" in diagnostic.message
+
+
+def test_lstat_failure_on_directory_entry_records_diagnostic(tmp_path, monkeypatch):
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    make_file(blocked / "hidden.py", 'os.environ["HIDDEN_KEY"]\n')
+    original_lstat = sc.os.lstat
+
+    def fail_lstat(path, *args, **kwargs):
+        if Path(path) == blocked:
+            raise PermissionError(13, "Permission denied", str(path))
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(sc.os, "lstat", fail_lstat)
+    result = scan_directory(tmp_path)
+
+    assert "HIDDEN_KEY" not in result.all_keys
+    diagnostic = next(
+        d for d in result.diagnostics if d.code is DiagnosticCode.TRAVERSAL_ERROR
+    )
+    assert diagnostic.severity == "error"
+    assert diagnostic.path == "blocked"
+    assert "cannot traverse blocked" in diagnostic.message
+    assert "Permission denied" in diagnostic.message
 
 
 def test_gitignore_directory_is_ignored(tmp_path):

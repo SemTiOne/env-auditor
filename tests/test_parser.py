@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import sys
 import textwrap
 from pathlib import Path
 
@@ -107,9 +109,6 @@ def test_invalid_key_skipped(tmp_path):
 
 
 def test_unreadable_file_returns_none(tmp_path):
-    import os
-    import sys
-
     if sys.platform == "win32":
         pytest.skip("chmod file locking not reliable on Windows")
     if hasattr(os, "getuid") and os.getuid() == 0:

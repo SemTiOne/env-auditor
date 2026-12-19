@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - A scan root access failure now always produces a structured `INPUT_PATH_INVALID` diagnostic and an `INCOMPLETE` report, even if a later filesystem check would succeed; on Python 3.10–3.13 this previously crashed or silently skipped config and env preflight.
 - Multiple unreadable env files now each produce an `INPUT_PATH_INVALID` diagnostic instead of reporting only the first failed file.
 - The 1 MB file-size limit now applies only to supported source files. Unsupported files such as images, archives, and lockfiles are ignored before the size check and no longer produce a misleading size warning.
+- Filesystem entries whose type or symlink status cannot be inspected now produce error diagnostics and make the scan `INCOMPLETE`; directories misclassified as files by `os.walk()` are no longer silently counted as unsupported.
 
 ## [0.2.0] - 2026-07-15
 
