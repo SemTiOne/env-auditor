@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 from stat import S_ISREG
 from typing import NoReturn
@@ -20,7 +21,7 @@ from env_auditor.config import (
 from env_auditor.models import DiagnosticCode, ScanDiagnostic
 from env_auditor.parser import parse_env_files
 from env_auditor.reporter import render_json, render_text
-from env_auditor.scanner import scan_directory
+from env_auditor.scanner import sanitize_raw, scan_directory
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Argument parser
@@ -120,6 +121,15 @@ def _build_parser() -> argparse.ArgumentParser:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
+class _InputPathError(Exception):
+    """A preflight path resolution failure tied to a specific input path."""
+
+    def __init__(self, path: Path, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.path = path
+        self.cause = cause
+
+
 def _resolve_scan_root(raw_path: str) -> tuple[Path, Exception | None]:
     """Resolve the scan root directory.
 
@@ -159,7 +169,10 @@ def _resolve_env_files(raw_files: list[str], scan_root: Path) -> list[Path]:
         p = Path(raw)
         if not p.is_absolute():
             p = scan_root / p
-        resolved = p.resolve()
+        try:
+            resolved = p.resolve()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise _InputPathError(p, exc) from exc
         try:
             mode = resolved.stat().st_mode
         except (FileNotFoundError, NotADirectoryError):
@@ -199,7 +212,10 @@ def _resolve_exclude_dirs(raw_dirs: list[str], scan_root: Path) -> list[Path]:
         p = Path(raw_safe)
         if not p.is_absolute():
             p = scan_root / p
-        resolved = p.resolve()
+        try:
+            resolved = p.resolve()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise _InputPathError(p, exc) from exc
         try:
             resolved.relative_to(scan_root)
         except ValueError:
@@ -219,11 +235,15 @@ def _die(msg: str) -> NoReturn:
 
 
 def _project_path(path: Path, scan_root: Path) -> str:
-    """Return a project-relative path, or just the basename if outside root."""
+    """Return a sanitized project-relative path, or the basename if outside root."""
+    candidate = path
+    if not candidate.is_absolute():
+        candidate = scan_root / candidate
     try:
-        return str(path.relative_to(scan_root))
+        relative = str(candidate.relative_to(scan_root))
     except ValueError:
-        return path.name or "."
+        relative = candidate.name or "."
+    return sanitize_raw(relative)
 
 
 def _preflight_diagnostic(
@@ -232,6 +252,10 @@ def _preflight_diagnostic(
     path: str | None = None,
 ) -> ScanDiagnostic:
     """Build a structured INPUT_PATH_INVALID diagnostic for a preflight failure."""
+    if isinstance(exc, _InputPathError):
+        return _preflight_diagnostic(
+            exc.cause, scan_root, _project_path(exc.path, scan_root)
+        )
     if isinstance(exc, ConfigError):
         location = _project_path(exc.path, scan_root)
         message = str(exc)
@@ -282,9 +306,11 @@ def _build_config(
     cfg = EnvAuditorConfig()
     preflight_diagnostic: ScanDiagnostic | None = None
     config_path: Path | None = None
+    raw_config_path: Path | None = None
     try:
         if args.config:
-            config_path = Path(args.config).resolve()
+            raw_config_path = Path(args.config)
+            config_path = raw_config_path.resolve()
             try:
                 mode = config_path.stat().st_mode
             except (FileNotFoundError, NotADirectoryError):
@@ -299,11 +325,12 @@ def _build_config(
         preflight_diagnostic = _preflight_diagnostic(exc, scan_root)
     except (OSError, ValueError, RuntimeError) as exc:
         cfg = EnvAuditorConfig()
-        location = (
-            _project_path(config_path, scan_root)
-            if isinstance(exc, OSError) and config_path is not None
-            else "."
-        )
+        if config_path is not None:
+            location = _project_path(config_path, scan_root)
+        elif raw_config_path is not None:
+            location = _project_path(raw_config_path, scan_root)
+        else:
+            location = "."
         preflight_diagnostic = _preflight_diagnostic(exc, scan_root, location)
 
     merged = merge_cli_into_config(
@@ -351,7 +378,7 @@ def _run_audit(
     if input_path_error is None and preflight is None:
         try:
             env_paths = _resolve_env_files(cfg.env_files, scan_root)
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (_InputPathError, OSError, ValueError, RuntimeError) as exc:
             preflight = _preflight_diagnostic(exc, scan_root)
         else:
             if not env_paths:
@@ -364,7 +391,7 @@ def _run_audit(
             if cfg.exclude_dirs:
                 try:
                     extra_exclude = _resolve_exclude_dirs(cfg.exclude_dirs, scan_root)
-                except (OSError, ValueError, RuntimeError) as exc:
+                except (_InputPathError, OSError, ValueError, RuntimeError) as exc:
                     preflight = _preflight_diagnostic(exc, scan_root)
 
     parsed_env = parse_env_files([])
@@ -394,7 +421,18 @@ def _run_audit(
             file=sys.stderr,
         )
 
-    result = evaluate_audit(cfg, scan_result, parsed_env)
+    if any(
+        diagnostic.code is DiagnosticCode.INPUT_PATH_INVALID
+        for diagnostic in scan_result.diagnostics
+    ):
+        # Preflight aborted before the source scan, so findings derived from
+        # partial env data would be unproven.
+        parsed_env = parse_env_files([])
+        eval_cfg = replace(cfg, required_keys=[])
+    else:
+        eval_cfg = cfg
+
+    result = evaluate_audit(eval_cfg, scan_result, parsed_env)
 
     fmt = cfg.output_format or "text"
     if fmt == "json":

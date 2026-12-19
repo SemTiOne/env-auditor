@@ -511,6 +511,84 @@ def test_scan_root_stat_value_error_is_incomplete(tmp_path, capsys, monkeypatch)
     assert "PASS" not in out
 
 
+def test_partial_env_read_failure_has_no_unproven_policy_findings(
+    tmp_path, capsys, monkeypatch
+):
+    env_path = write_project(tmp_path, "# no references\n", "OLD_KEY=\n")
+    unreadable_env = tmp_path / "production.env"
+    unreadable_env.write_text("PROD_KEY=1\n", encoding="utf-8")
+    config_path = tmp_path / ".env-auditorrc"
+    config_path.write_text('required_keys = ["MISSING"]\n', encoding="utf-8")
+    original_read_text = Path.read_text
+
+    def deny_env_read(self, *args, **kwargs):
+        if self == unreadable_env:
+            raise PermissionError(13, "Permission denied", str(self))
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", deny_env_read)
+
+    code, out, err = run_cli(
+        scan_args(
+            tmp_path,
+            env_path,
+            "--env",
+            str(unreadable_env),
+            "--format",
+            "json",
+        ),
+        capsys,
+    )
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    assert data["stale"] == []
+    assert data["missing_values"] == []
+    assert data["undocumented"] == []
+    assert data["required_missing"] == []
+    assert data["summary"]["stale"] == 0
+    assert data["summary"]["missing_values"] == 0
+    assert data["summary"]["required_missing"] == 0
+    assert data["summary"]["undocumented"] == 0
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert diagnostic["path"] == "production.env"
+    assert "OLD_KEY" not in out
+    assert "MISSING" not in out
+    assert "PASS" not in out
+    assert "env-auditor: error:" in err
+
+    text_code, text_out, _ = run_cli(
+        scan_args(tmp_path, env_path, "--env", str(unreadable_env)), capsys
+    )
+    assert text_code == 2
+    assert "Result: INCOMPLETE" in text_out
+    assert "OLD_KEY" not in text_out
+    assert "MISSING" not in text_out
+
+
+def test_missing_configured_env_file_warns_and_scan_continues(tmp_path, capsys):
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    missing_env = tmp_path / "missing.env"
+
+    code, out, err = run_cli(
+        scan_args(tmp_path, env_path, "--env", str(missing_env), "--format", "json"),
+        capsys,
+    )
+
+    data = json.loads(out)
+    assert code == 0
+    assert data["status"] == "pass"
+    assert data["exit_code"] == 0
+    assert data["diagnostics"] == []
+    assert "env-auditor: warning: env file not found:" in err
+    assert "missing.env" in err
+
+
 def test_unreadable_env_file_makes_scan_incomplete(tmp_path, capsys, monkeypatch):
     env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
     original_read_text = Path.read_text
@@ -577,11 +655,23 @@ def test_unreadable_gitignore_makes_scan_incomplete(tmp_path, capsys, monkeypatc
 
 
 @pytest.mark.parametrize(
-    "failure_point",
-    ["config_resolve", "env_resolve", "exclude_resolve"],
+    ("failure_point", "expected_path"),
+    [
+        ("config_resolve", "custom.toml"),
+        ("env_resolve", ".env.example"),
+        ("exclude_resolve", "vendor"),
+    ],
+)
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("Symlink loop from '/private/loop'"),
+        ValueError("embedded null byte"),
+    ],
+    ids=["runtime-error", "value-error"],
 )
 def test_preflight_resolution_failures_are_incomplete(
-    tmp_path, capsys, monkeypatch, failure_point
+    tmp_path, capsys, monkeypatch, failure_point, expected_path, exc
 ):
     env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
     config_path = tmp_path / "custom.toml"
@@ -595,7 +685,7 @@ def test_preflight_resolution_failures_are_incomplete(
             "exclude_resolve": exclude_path,
         }[failure_point]
         if self == denied:
-            raise RuntimeError("Symlink loop from '/private/loop'")
+            raise exc
         return original_resolve(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", deny_resolve)
@@ -618,12 +708,51 @@ def test_preflight_resolution_failures_are_incomplete(
         d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
     )
     assert diagnostic["severity"] == "error"
-    assert diagnostic["path"] == "."
+    assert diagnostic["path"] == expected_path
     assert diagnostic["line"] is None
     assert diagnostic["message"] == "cannot resolve input path"
     assert str(tmp_path) not in diagnostic["message"]
     assert "env-auditor: error:" in err
     assert "Traceback" not in err
+    assert "PASS" not in out
+
+
+def test_relative_config_resolution_failure_preserves_project_path(
+    tmp_path, capsys, monkeypatch
+):
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    relative_config = Path("custom.toml")
+    original_resolve = Path.resolve
+
+    def deny_relative_config(self, *args, **kwargs):
+        if self == relative_config:
+            raise ValueError("embedded null byte")
+        return original_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", deny_relative_config)
+
+    code, out, err = run_cli(
+        scan_args(
+            tmp_path,
+            env_path,
+            "--config",
+            str(relative_config),
+            "--format",
+            "json",
+        ),
+        capsys,
+    )
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert diagnostic["path"] == "custom.toml"
+    assert diagnostic["message"] == "cannot resolve input path"
+    assert str(tmp_path) not in diagnostic["message"]
+    assert "env-auditor: error:" in err
     assert "PASS" not in out
 
 
@@ -745,6 +874,7 @@ def test_env_path_with_embedded_nul_is_incomplete(tmp_path, capsys):
     )
     assert diagnostic["severity"] == "error"
     assert diagnostic["line"] is None
+    assert "\x00" not in diagnostic["path"]
     assert diagnostic["message"] == "cannot resolve input path"
     assert str(tmp_path) not in diagnostic["message"]
     assert "env-auditor: error:" in err

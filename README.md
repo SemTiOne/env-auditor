@@ -99,6 +99,8 @@ ignore_keys = ["CI"]
 
 CLI flags always override config file values.
 
+Missing env files are skipped with a warning; the remaining files are still audited, and if no env file exists all code references are reported as undocumented. An unreadable env file, or an unreadable, malformed, or oversized config file, produces an incomplete report with exit code `2`.
+
 `ignore_keys` excludes specific variable names from every category (undocumented, stale, missing values, required). `required_keys` is the inverse: names that must appear in at least one env file; always reported as a failure if absent, whether or not they're referenced in code (useful for infra-only vars like `DATABASE_URL` that no source file ever touches directly).
 
 ## Supported languages
