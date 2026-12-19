@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import builtins
+import sys
 import textwrap
+import types
 from pathlib import Path
+
+import pytest
 
 from env_auditor.config import (
     CONFIG_FILE_SIZE_LIMIT,
+    ConfigError,
     EnvAuditorConfig,
     _dict_to_config,
     _minimal_toml_parse,
@@ -278,8 +284,6 @@ def test_parse_toml_file_pyproject_via_fallback_parser(tmp_path, monkeypatch):
     imports to fail (simulating Python 3.10 without tomli installed) and
     confirm _parse_toml_file still finds [tool.env-auditor] through the
     fallback parser, rather than returning None and silently defaulting."""
-    import builtins
-
     real_import = builtins.__import__
 
     def blocking_import(name, *args, **kwargs):
@@ -364,16 +368,15 @@ def test_load_config_from_file_no_section_warns_and_defaults(tmp_path, capsys):
     assert cfg.strict is False  # default
 
 
-def test_load_config_from_file_oversized_warns_and_defaults(tmp_path, capsys):
+def test_load_config_from_file_oversized_raises_config_error(tmp_path, capsys):
     p = tmp_path / "myconfig.toml"
     p.write_text(
         "strict = true\n" + "# padding\n" * (CONFIG_FILE_SIZE_LIMIT // 10),
         encoding="utf-8",
     )
-    cfg = load_config_from_file(p)
-    err = capsys.readouterr().err
-    assert "size limit" in err
-    assert cfg.strict is False  # oversized file rejected, default used
+    with pytest.raises(ConfigError, match="size limit"):
+        load_config_from_file(p)
+    assert capsys.readouterr().err == ""
 
 
 def test_load_config_from_file_pyproject_named_file(tmp_path):
@@ -396,3 +399,93 @@ def test_load_envcheck_toml_filename(tmp_path):
     p.write_text("strict = true\n", encoding="utf-8")
     cfg = load_config(tmp_path)
     assert cfg.strict is True
+
+
+def test_load_config_skips_directory_candidate(tmp_path):
+    (tmp_path / ".env-auditorrc").mkdir()
+    cfg = load_config(tmp_path)
+    assert cfg.env_files == [".env.example"]
+
+
+def test_read_config_raw_stat_error_raises_config_error(tmp_path, monkeypatch):
+    p = write_rc(tmp_path, "strict = true\n")
+    original_stat = Path.stat
+
+    def deny_stat(self, *args, **kwargs):
+        if self == p:
+            raise PermissionError(13, "Permission denied", str(self))
+        return original_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_stat)
+    with pytest.raises(
+        ConfigError, match="cannot access config file: Permission denied"
+    ):
+        load_config_from_file(p)
+
+
+def test_parse_toml_file_uses_tomllib(tmp_path, monkeypatch):
+    p = write_rc(tmp_path, "strict = true\n")
+    fake = types.ModuleType("tomllib")
+
+    def fake_load(_file):
+        return {"strict": True}
+
+    fake.load = fake_load
+    monkeypatch.setitem(sys.modules, "tomllib", fake)
+    assert _parse_toml_file(p, is_pyproject=False) == {"strict": True}
+
+
+def test_parse_toml_file_uses_tomli_when_tomllib_unavailable(tmp_path, monkeypatch):
+    p = write_rc(tmp_path, "strict = true\n")
+    fake = types.ModuleType("tomli")
+
+    def fake_load(_file):
+        return {"strict": True}
+
+    fake.load = fake_load
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", fake)
+    assert _parse_toml_file(p, is_pyproject=False) == {"strict": True}
+
+
+def test_minimal_toml_parse_skips_line_without_equals(tmp_path):
+    p = write_rc(tmp_path, "not an assignment\nstrict = true\n")
+    result = _minimal_toml_parse(p)
+    assert result == {"strict": True}
+
+
+def test_minimal_toml_parse_unquoted_value(tmp_path):
+    p = write_rc(tmp_path, "bare = value\n")
+    result = _minimal_toml_parse(p)
+    assert result == {"bare": "value"}
+
+
+def test_dict_to_config_list_from_string(tmp_path):
+    p = tmp_path / ".env-auditorrc"
+    cfg = _dict_to_config({"ignore_keys": "CI"}, p)
+    assert cfg.ignore_keys == ["CI"]
+
+
+def test_dict_to_config_invalid_output_format_warns(tmp_path, capsys):
+    p = tmp_path / ".env-auditorrc"
+    cfg = _dict_to_config({"output_format": "xml"}, p)
+    assert cfg.output_format == "text"
+    assert "invalid output_format 'xml'" in capsys.readouterr().err
+
+
+def test_dict_to_config_invalid_value_warns(tmp_path, capsys):
+    class _BadBool:
+        def __bool__(self):
+            raise TypeError("cannot coerce")
+
+    p = tmp_path / ".env-auditorrc"
+    cfg = _dict_to_config({"strict": _BadBool()}, p)
+    assert cfg.strict is False
+    assert "invalid value for 'strict'" in capsys.readouterr().err
+
+
+def test_merge_cli_invalid_output_format_uses_text(capsys):
+    cfg = EnvAuditorConfig(output_format="json")
+    merged = merge_cli_into_config(cfg, output_format="xml")
+    assert merged.output_format == "text"
+    assert "invalid output_format 'xml'" in capsys.readouterr().err

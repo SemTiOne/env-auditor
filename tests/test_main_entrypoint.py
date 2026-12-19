@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+from env_auditor.cli import main
+
 
 def test_dunder_main_runs_in_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -88,3 +90,38 @@ def test_cli_survives_non_utf8_stdout_encoding(tmp_path: Path) -> None:
         f"crashed under cp1252 stdout encoding — stderr:\n{result.stderr}"
     )
     assert "PASS" in result.stdout
+
+
+def test_main_tolerates_streams_without_reconfigure_and_reconfigure_errors(
+    monkeypatch,
+):
+    class PlainOut:
+        def __init__(self):
+            self.parts = []
+
+        def write(self, text):
+            self.parts.append(text)
+            return len(text)
+
+        def flush(self):
+            pass
+
+    class BrokenReconfigure:
+        def reconfigure(self, **kwargs):
+            raise OSError("closed")
+
+        def write(self, text):
+            return len(text)
+
+        def flush(self):
+            pass
+
+    out = PlainOut()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", BrokenReconfigure())
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+
+    assert exc.value.code == 0
+    assert "env-auditor" in "".join(out.parts)

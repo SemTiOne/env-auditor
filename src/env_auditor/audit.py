@@ -14,6 +14,14 @@ class AuditStatus(str, Enum):
 
     PASS = "pass"
     FAIL = "fail"
+    INCOMPLETE = "incomplete"
+
+
+_EXIT_CODES: dict[AuditStatus, int] = {
+    AuditStatus.PASS: 0,
+    AuditStatus.FAIL: 1,
+    AuditStatus.INCOMPLETE: 2,
+}
 
 
 @dataclass(frozen=True)
@@ -27,7 +35,7 @@ class AuditResult:
 
     @property
     def exit_code(self) -> int:
-        return 0 if self.status is AuditStatus.PASS else 1
+        return _EXIT_CODES[self.status]
 
     @property
     def passed(self) -> bool:
@@ -64,7 +72,12 @@ def evaluate_audit(
     failing = bool(
         effective_undoc or diff.required_missing or (cfg.strict and effective_stale)
     )
-    status = AuditStatus.FAIL if failing else AuditStatus.PASS
+    if scan_snapshot.incomplete:
+        status = AuditStatus.INCOMPLETE
+    elif failing:
+        status = AuditStatus.FAIL
+    else:
+        status = AuditStatus.PASS
 
     return AuditResult(
         diff=diff,

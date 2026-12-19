@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import sys
 import textwrap
 from pathlib import Path
 
@@ -107,9 +109,6 @@ def test_invalid_key_skipped(tmp_path):
 
 
 def test_unreadable_file_returns_none(tmp_path):
-    import os
-    import sys
-
     if sys.platform == "win32":
         pytest.skip("chmod file locking not reliable on Windows")
     if hasattr(os, "getuid") and os.getuid() == 0:
@@ -161,3 +160,26 @@ def test_empty_keys_property(tmp_path):
     result = parse_env_file(p)
     assert result is not None
     assert result.empty_keys == frozenset({"BAZ", "QUX"})
+
+
+def test_line_without_equals_skipped(tmp_path):
+    p = write_env(tmp_path, "JUST_A_TOKEN\nFOO=bar\n")
+    result = parse_env_file(p)
+    assert result is not None
+    assert result.all_keys == frozenset({"FOO"})
+
+
+def test_unreadable_env_file_warns_without_callback(tmp_path, capsys, monkeypatch):
+    p = write_env(tmp_path, "FOO=bar\n")
+    original_read_text = Path.read_text
+
+    def deny_read_text(self, *args, **kwargs):
+        if self == p:
+            raise PermissionError(13, "Permission denied", str(self))
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", deny_read_text)
+    assert parse_env_file(p) is None
+    err = capsys.readouterr().err
+    assert "env-auditor: warning: cannot read" in err
+    assert "Permission denied" in err

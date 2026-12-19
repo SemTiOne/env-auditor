@@ -56,7 +56,7 @@ dependencies = [
 
 [tool.hatch.envs.default.scripts]
 test = "pytest --cov=env_auditor --cov-report=term-missing {args}"
-test-ci = "pytest --cov=env_auditor --cov-report=term-missing --cov-fail-under=85 {args}"
+test-ci = "pytest --cov=env_auditor --cov-report=term-missing --cov-fail-under=100 {args}"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # pytest configuration
@@ -81,4 +81,5 @@ exclude_lines = [
   "if __name__ == .__main__.:",
   "raise NotImplementedError",
 ]
+fail_under = 100
 show_missing = true

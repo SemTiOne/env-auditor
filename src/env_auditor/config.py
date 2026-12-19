@@ -5,6 +5,7 @@ import sys
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 # Config file is searched in this order within the scan root.
@@ -15,6 +16,14 @@ CONFIG_FILE_SIZE_LIMIT = 512 * 1024  # 512 KB
 
 # Pre-compiled for _minimal_toml_parse — never constructed from user input
 _LIST_ITEMS_RE: re.Pattern[str] = re.compile(r'"([^"]*)"')
+
+
+class ConfigError(Exception):
+    """A config file exists but could not be read or parsed safely."""
+
+    def __init__(self, path: Path, message: str) -> None:
+        super().__init__(message)
+        self.path = path
 
 
 @dataclass
@@ -54,25 +63,35 @@ def load_config(scan_root: Path) -> EnvAuditorConfig:
 
     Looks for ``.env-auditorrc``, ``env-auditor.toml``, or
     ``[tool.env-auditor]`` inside ``pyproject.toml``. Returns default
-    config if none is found or if the file exceeds the size limit.
+    config if none is found.
 
     Args:
         scan_root: Resolved absolute path to the project root.
 
     Returns:
         Populated EnvAuditorConfig (defaults if no config file found).
+
+    Raises:
+        ConfigError: If a discovered config file cannot be accessed, read,
+            parsed, or exceeds the size limit.
     """
     for filename in CONFIG_FILENAMES:
         candidate = scan_root / filename
-        if not candidate.is_file():
+        try:
+            mode = candidate.stat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise ConfigError(
+                candidate,
+                f"cannot access config file: {_os_error_reason(exc)}",
+            ) from exc
+        if not S_ISREG(mode):
             continue
 
-        raw, hard_error = _read_config_raw(candidate)
-        if hard_error:
-            # A candidate that exists but is broken (unreadable, unparseable)
-            # stops the search here rather than silently falling through to
-            # a different config file the user may not know exists.
-            return EnvAuditorConfig()
+        raw, error = _read_config_raw(candidate)
+        if error is not None:
+            raise error
         if raw is None:
             # File parsed fine but has no env-auditor section for us (e.g. a
             # pyproject.toml without [tool.env-auditor]), keep looking.
@@ -94,9 +113,16 @@ def load_config_from_file(path: Path) -> EnvAuditorConfig:
         path: Resolved absolute path to the config file.
 
     Returns:
-        Populated EnvAuditorConfig (defaults if the file cannot be parsed).
+        Populated EnvAuditorConfig (defaults if the file has no env-auditor
+        section).
+
+    Raises:
+        ConfigError: If the file cannot be accessed, read, parsed, or exceeds
+            the size limit.
     """
-    raw, _hard_error = _read_config_raw(path)
+    raw, error = _read_config_raw(path)
+    if error is not None:
+        raise error
     if raw is None:
         print(
             f"env-auditor: warning: no [tool.env-auditor] section found in "
@@ -108,7 +134,14 @@ def load_config_from_file(path: Path) -> EnvAuditorConfig:
     return _dict_to_config(raw, path)
 
 
-def _read_config_raw(path: Path) -> tuple[dict[str, Any] | None, bool]:
+def _os_error_reason(exc: OSError) -> str:
+    """Return a stable, path-free reason for a config filesystem error."""
+    return exc.strerror or type(exc).__name__
+
+
+def _read_config_raw(
+    path: Path,
+) -> tuple[dict[str, Any] | None, ConfigError | None]:
     """Validate size, parse path as TOML, and return its env-auditor section.
 
     Shared by :func:`load_config` (auto-discovery) and
@@ -119,41 +152,36 @@ def _read_config_raw(path: Path) -> tuple[dict[str, Any] | None, bool]:
         path: Path to a config file that is known to exist.
 
     Returns:
-        ``(raw, hard_error)`` where:
+        ``(raw, error)`` where:
         - ``raw`` is the parsed env-auditor section dict, or ``None`` if the
           file parsed cleanly but has no such section (e.g. pyproject.toml
           without ``[tool.env-auditor]``).
-        - ``hard_error`` is ``True`` if the file could not be stat'd, exceeded
-          the size limit, or failed to parse. Callers should not treat a
-          hard error the same as "no section found".
+        - ``error`` is a :class:`ConfigError` if the file could not be stat'd,
+          exceeded the size limit, or failed to parse.
     """
     try:
         size = path.stat().st_size
     except OSError as exc:
-        print(
-            f"env-auditor: warning: cannot stat config file {path}: {exc}",
-            file=sys.stderr,
+        return None, ConfigError(
+            path, f"cannot access config file: {_os_error_reason(exc)}"
         )
-        return None, True
 
     if size > CONFIG_FILE_SIZE_LIMIT:
-        print(
-            f"env-auditor: warning: config file {path} exceeds "
-            f"{CONFIG_FILE_SIZE_LIMIT // 1024} KB size limit, using defaults",
-            file=sys.stderr,
+        return None, ConfigError(
+            path,
+            f"config file exceeds {CONFIG_FILE_SIZE_LIMIT // 1024} KB size limit",
         )
-        return None, True
 
     try:
         raw = _parse_toml_file(path, is_pyproject=(path.name == "pyproject.toml"))
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(
-            f"env-auditor: warning: could not parse config {path}: {exc}",
-            file=sys.stderr,
-        )
-        return None, True
+        if isinstance(exc, OSError):
+            message = f"cannot read config file: {_os_error_reason(exc)}"
+        else:
+            message = "could not parse config file"
+        return None, ConfigError(path, message)
 
-    return raw, False
+    return raw, None
 
 
 def _parse_toml_file(path: Path, is_pyproject: bool) -> dict[str, Any] | None:

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import json
+
+from env_auditor.audit import AuditResult, AuditStatus
 from env_auditor.differ import diff_keys
+from env_auditor.reporter import render_json, render_text
+from env_auditor.scanner import ScanResult, ScanSnapshot
 
 
 def test_undocumented_keys():
@@ -89,13 +94,6 @@ def test_returns_frozensets():
 
 
 def test_ignore_keys_removes_from_undocumented():
-    import json
-
-    from env_auditor.audit import AuditResult, AuditStatus
-    from env_auditor.differ import diff_keys
-    from env_auditor.reporter import render_json, render_text
-    from env_auditor.scanner import ScanResult, ScanSnapshot
-
     diff = diff_keys(frozenset({"FOO", "IGNORED"}), frozenset({"FOO"}), frozenset())
     result = AuditResult(
         diff=diff,
@@ -114,11 +112,6 @@ def test_ignore_keys_removes_from_undocumented():
 
 
 def test_ignore_keys_removes_from_stale():
-    from env_auditor.audit import AuditResult, AuditStatus
-    from env_auditor.differ import diff_keys
-    from env_auditor.reporter import render_text
-    from env_auditor.scanner import ScanResult, ScanSnapshot
-
     diff = diff_keys(
         frozenset({"FOO"}), frozenset({"FOO", "STALE_BUT_IGNORED"}), frozenset()
     )

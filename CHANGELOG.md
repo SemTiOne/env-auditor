@@ -6,8 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+- Scan results distinguish files encountered, supported files inspected successfully, supported files skipped, symlinks intentionally ignored, and unsupported files outside scanner scope.
+- JSON reports include `status`, `exit_code`, and structured `diagnostics` alongside the legacy `result` field. An incomplete scan sets legacy `result` to `fail` so older consumers cannot treat it as a successful audit.
+
+### Changed
+- Exit code `2` now also represents material incomplete scans: skipped supported files or overlong lines, unreadable files, `stat()` failures, invalid UTF-8, directory traversal errors, and invalid or unresolvable input paths. Such scans display `Result: INCOMPLETE` and never `PASS`.
+- Missing env files remain a warning-and-skip condition: the file is ignored, remaining env files are still audited, and an empty env set reports all code references as undocumented.
+- Unreadable, malformed, or oversized config files now produce a structured `INPUT_PATH_INVALID` diagnostic and an incomplete report instead of warning and falling back to defaults.
+- CLI stderr lines now use the diagnostic severity (`error` or `warning`) instead of labeling every diagnostic as a warning.
+- CI now enforces 100% line and branch coverage instead of 85%.
+- CI now tests Python 3.10–3.14 across Ubuntu, Windows, and macOS.
+
 ### Fixed
+- Skipped supported files or overlong supported lines, unreadable or undecodable files, and traversal errors could previously produce `PASS` with exit code `0`; they now produce `INCOMPLETE` with exit code `2`. Invalid or unresolvable scan roots now produce a structured `INPUT_PATH_INVALID` diagnostic and an `INCOMPLETE` report instead of exiting or raising before the report is rendered.
+- Preflight input-path failures no longer combine partially parsed env data with an unscanned source tree, so incomplete reports do not show unproven stale, missing-value, or required-key findings. Resolution diagnostics for config, env files, and excludes now retain the project-relative input path instead of `"."`.
+- Config auto-discovery is skipped when the scan root is not an accessible directory, so invalid or cyclic symlink scan roots report the input-path failure instead of a config-file error.
+- A scan root access failure now always produces a structured `INPUT_PATH_INVALID` diagnostic and an `INCOMPLETE` report, even if a later filesystem check would succeed; on Python 3.10–3.13 this previously crashed or silently skipped config and env preflight.
+- Multiple unreadable env files now each produce an `INPUT_PATH_INVALID` diagnostic instead of reporting only the first failed file.
 - The 1 MB file-size limit now applies only to supported source files. Unsupported files such as images, archives, and lockfiles are ignored before the size check and no longer produce a misleading size warning.
+- Filesystem entries whose type or symlink status cannot be inspected now produce error diagnostics and make the scan `INCOMPLETE`; directories misclassified as files by `os.walk()` are no longer silently counted as unsupported.
 
 ## [0.2.0] - 2026-07-15
 

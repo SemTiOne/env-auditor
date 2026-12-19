@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping
+import stat
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -87,6 +88,11 @@ class ScanResult:
     dynamic_refs: list[DynamicRef] = field(default_factory=list)
     skipped_files: list[str] = field(default_factory=list)
     diagnostics: list[ScanDiagnostic] = field(default_factory=list)
+    files_encountered: int = 0
+    supported_files_inspected: int = 0
+    supported_files_skipped: int = 0
+    symlinks_ignored: int = 0
+    unsupported_files: int = 0
 
     @property
     def all_keys(self) -> frozenset[str]:
@@ -102,6 +108,11 @@ class ScanSnapshot:
     dynamic_refs: tuple[DynamicRef, ...]
     skipped_files: tuple[str, ...]
     diagnostics: tuple[ScanDiagnostic, ...]
+    files_encountered: int
+    supported_files_inspected: int
+    supported_files_skipped: int
+    symlinks_ignored: int
+    unsupported_files: int
 
     @classmethod
     def from_scan_result(cls, scan: ScanResult) -> ScanSnapshot:
@@ -115,11 +126,20 @@ class ScanSnapshot:
             dynamic_refs=tuple(scan.dynamic_refs),
             skipped_files=tuple(scan.skipped_files),
             diagnostics=tuple(scan.diagnostics),
+            files_encountered=scan.files_encountered,
+            supported_files_inspected=scan.supported_files_inspected,
+            supported_files_skipped=scan.supported_files_skipped,
+            symlinks_ignored=scan.symlinks_ignored,
+            unsupported_files=scan.unsupported_files,
         )
 
     @property
     def all_keys(self) -> frozenset[str]:
         return frozenset(self.references)
+
+    @property
+    def incomplete(self) -> bool:
+        return any(d.severity == "error" for d in self.diagnostics)
 
 
 def sanitize_raw(text: str) -> str:
@@ -137,9 +157,28 @@ def sanitize_raw(text: str) -> str:
     return _ANSI_AND_CTRL_RE.sub("", text)
 
 
+def _input_access_diagnostic(exc: Exception, path: str = ".") -> ScanDiagnostic:
+    """Build an INPUT_PATH_INVALID diagnostic for a filesystem access failure."""
+    message = (
+        f"cannot access input path: {_error_reason(exc)}"
+        if isinstance(exc, OSError)
+        else "cannot resolve input path"
+    )
+    return ScanDiagnostic(
+        code=DiagnosticCode.INPUT_PATH_INVALID,
+        severity="error",
+        path=path,
+        line=None,
+        message=message,
+    )
+
+
 def scan_directory(
     root: Path,
     extra_exclude: list[Path] | None = None,
+    *,
+    input_path_error: Exception | None = None,
+    preflight_diagnostics: Sequence[ScanDiagnostic] = (),
 ) -> ScanResult:
     """Walk *root* recursively and extract all env var references.
 
@@ -148,14 +187,22 @@ def scan_directory(
     - Unsupported file types are ignored before any size or read check.
     - Files over 1 MB are skipped and recorded as FILE_TOO_LARGE diagnostics.
     - Lines over 2000 characters are skipped and recorded as LINE_TOO_LONG.
+    - Unreadable, undecodable, or untraversable inputs are recorded as
+      diagnostics instead of being treated as clean.
     - No file is imported, eval'd, or executed; all reading is raw text.
     - Dynamic reference raw content is sanitized before storage (ANSI injection).
     - Occurrences per key are capped to prevent unbounded memory use.
     - ``extra_exclude`` paths must be within root (enforced by caller).
 
     Args:
-        root: Resolved absolute path to scan root.
+        root: Resolved absolute path to scan root, or the raw path when
+            resolution failed.
         extra_exclude: Additional resolved absolute paths to exclude.
+        input_path_error: Resolution failure from the caller. When provided,
+            it is reported as INPUT_PATH_INVALID without accessing *root*.
+        preflight_diagnostics: Structured diagnostics from the caller for
+            config or input path failures before scanning. When non-empty,
+            they are included in the result without accessing *root*.
 
     Returns:
         ScanResult containing references, dynamic refs, and diagnostics for
@@ -173,30 +220,143 @@ def scan_directory(
             # --exclude src/vendor would also exclude root/vendor, lib/vendor).
             excluded_abs.add(excl)
 
-    gitignore_dirs, gitignore_diagnostic = _load_gitignore_dirs(root)
+    result = ScanResult()
+
+    if input_path_error is not None:
+        message = "cannot resolve input path"
+        if isinstance(input_path_error, OSError):
+            message = f"{message}: {_error_reason(input_path_error)}"
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.INPUT_PATH_INVALID,
+                severity="error",
+                path=".",
+                line=None,
+                message=message,
+            )
+        )
+        return result
+
+    if preflight_diagnostics:
+        result.diagnostics.extend(preflight_diagnostics)
+        return result
+
+    try:
+        root_mode = root.stat().st_mode
+    except (OSError, ValueError) as exc:
+        result.diagnostics.append(_input_access_diagnostic(exc))
+        return result
+
+    if not stat.S_ISDIR(root_mode):
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.INPUT_PATH_INVALID,
+                severity="error",
+                path=".",
+                line=None,
+                message="input path is not a directory",
+            )
+        )
+        return result
+
+    try:
+        gitignore_dirs, gitignore_diagnostic = _load_gitignore_dirs(root)
+    except (OSError, ValueError) as exc:
+        result.diagnostics.append(_input_access_diagnostic(exc, ".gitignore"))
+        return result
     excluded_names.update(gitignore_dirs)
 
-    result = ScanResult()
     if gitignore_diagnostic is not None:
         result.diagnostics.append(gitignore_diagnostic)
 
-    for dirpath_str, dirnames, filenames in os.walk(str(root), followlinks=False):
+    def on_walk_error(error: OSError) -> None:
+        filename = error.filename
+        if isinstance(filename, str) and filename:
+            path = _rel(Path(filename), root)
+        else:
+            path = "."
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.TRAVERSAL_ERROR,
+                severity="error",
+                path=path,
+                line=None,
+                message=f"cannot traverse {path}: {_error_reason(error)}",
+            )
+        )
+
+    for dirpath_str, dirnames, filenames in os.walk(
+        str(root), followlinks=False, onerror=on_walk_error
+    ):
         dirpath = Path(dirpath_str)
 
-        # Prune excluded directories in-place so os.walk doesn't descend
-        dirnames[:] = [
-            d
-            for d in dirnames
-            if d not in excluded_names
-            and not _is_symlink(dirpath / d)
-            and (dirpath / d) not in excluded_abs
-        ]
+        # Prune excluded and symlinked directories in-place so os.walk doesn't
+        # descend into them.
+        kept_dirnames: list[str] = []
+        for dirname in sorted(dirnames):
+            candidate = dirpath / dirname
+            if dirname in excluded_names or candidate in excluded_abs:
+                continue
+            try:
+                mode = _lstat_mode(candidate)
+            except OSError as exc:
+                path = _rel(candidate, root)
+                result.diagnostics.append(
+                    ScanDiagnostic(
+                        code=DiagnosticCode.TRAVERSAL_ERROR,
+                        severity="error",
+                        path=path,
+                        line=None,
+                        message=f"cannot traverse {path}: {_error_reason(exc)}",
+                    )
+                )
+                continue
+            if stat.S_ISLNK(mode):
+                result.symlinks_ignored += 1
+                continue
+            kept_dirnames.append(dirname)
+        dirnames[:] = kept_dirnames
 
-        for filename in filenames:
+        for filename in sorted(filenames):
             filepath = dirpath / filename
+            result.files_encountered += 1
+
+            try:
+                mode = _lstat_mode(filepath)
+            except OSError as exc:
+                path = _rel(filepath, root)
+                result.diagnostics.append(
+                    ScanDiagnostic(
+                        code=DiagnosticCode.FILE_UNREADABLE,
+                        severity="error",
+                        path=path,
+                        line=None,
+                        message=f"cannot inspect {path}: {_error_reason(exc)}",
+                    )
+                )
+                continue
 
             # Never follow symlinks
-            if _is_symlink(filepath):
+            if stat.S_ISLNK(mode):
+                result.symlinks_ignored += 1
+                continue
+
+            # os.walk treats entries whose is_dir() probe raised OSError as
+            # files. Never silently skip a directory returned in filenames.
+            if stat.S_ISDIR(mode):
+                path = _rel(filepath, root)
+                result.diagnostics.append(
+                    ScanDiagnostic(
+                        code=DiagnosticCode.TRAVERSAL_ERROR,
+                        severity="error",
+                        path=path,
+                        line=None,
+                        message=(
+                            f"cannot traverse {path}: "
+                            "directory was classified as a file"
+                        ),
+                    )
+                )
                 continue
 
             _scan_file(filepath, root, result)
@@ -218,16 +378,30 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
     # Guard: applicable patterns exist for this file type
     patterns = _get_patterns(filepath)
     if not patterns:
+        result.unsupported_files += 1
         return
+
+    rel = _rel(filepath, root)
 
     # Guard: file size
     try:
         size = filepath.stat().st_size
-    except OSError:
+    except OSError as exc:
+        result.supported_files_skipped += 1
+        result.skipped_files.append(rel)
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.FILE_UNREADABLE,
+                severity="error",
+                path=rel,
+                line=None,
+                message=f"cannot stat {rel}: {_error_reason(exc)}",
+            )
+        )
         return
 
     if size > FILE_SIZE_LIMIT:
-        rel = _rel(filepath, root)
+        result.supported_files_skipped += 1
         result.skipped_files.append(rel)
         result.diagnostics.append(
             ScanDiagnostic(
@@ -240,11 +414,24 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
         )
         return
 
-    # Guard: readable
+    # Guard: readable and valid UTF-8
     try:
-        content = filepath.read_text(encoding="utf-8", errors="replace")
-    except (OSError, PermissionError, UnicodeDecodeError) as exc:
-        rel = _rel(filepath, root)
+        content = filepath.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        result.supported_files_skipped += 1
+        result.skipped_files.append(rel)
+        result.diagnostics.append(
+            ScanDiagnostic(
+                code=DiagnosticCode.FILE_INVALID_ENCODING,
+                severity="error",
+                path=rel,
+                line=None,
+                message=f"cannot decode {rel} as UTF-8: {exc.reason}",
+            )
+        )
+        return
+    except OSError as exc:
+        result.supported_files_skipped += 1
         result.skipped_files.append(rel)
         result.diagnostics.append(
             ScanDiagnostic(
@@ -252,12 +439,12 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
                 severity="error",
                 path=rel,
                 line=None,
-                message=f"cannot read {rel}: {exc}",
+                message=f"cannot read {rel}: {_error_reason(exc)}",
             )
         )
         return
 
-    rel_path = _rel(filepath, root)
+    result.supported_files_inspected += 1
     lines = content.splitlines()
 
     for lineno, line in enumerate(lines, start=1):
@@ -267,7 +454,7 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
                 ScanDiagnostic(
                     code=DiagnosticCode.LINE_TOO_LONG,
                     severity="error",
-                    path=rel_path,
+                    path=rel,
                     line=lineno,
                     message=f"line exceeds the {MAX_LINE_LENGTH} character scan limit",
                 )
@@ -295,7 +482,7 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
                     existing = result.references.setdefault(key, [])
                     # Cap occurrences to avoid unbounded memory on huge repos
                     if len(existing) < MAX_OCCURRENCES_PER_KEY:
-                        existing.append(Occurrence(file=rel_path, line=lineno))
+                        existing.append(Occurrence(file=rel, line=lineno))
 
             # Dynamic patterns — flag for manual review
             for regex in lang_pattern.dynamic_patterns:
@@ -303,7 +490,7 @@ def _scan_file(filepath: Path, root: Path, result: ScanResult) -> None:
                     # Sanitize raw content before storage — prevents ANSI injection
                     raw = sanitize_raw(match.group(0).strip())
                     result.dynamic_refs.append(
-                        DynamicRef(file=rel_path, line=lineno, raw=raw)
+                        DynamicRef(file=rel, line=lineno, raw=raw)
                     )
 
 
@@ -315,6 +502,11 @@ def _rel(filepath: Path, root: Path) -> str:
         return str(filepath)
 
 
+def _error_reason(exc: OSError) -> str:
+    """Return a stable, path-free error detail for diagnostics."""
+    return exc.strerror or str(exc) or type(exc).__name__
+
+
 def _get_patterns(filepath: Path) -> list[LanguagePattern]:
     """Return applicable LanguagePattern objects for *filepath*, or empty list."""
     name = filepath.name
@@ -323,12 +515,9 @@ def _get_patterns(filepath: Path) -> list[LanguagePattern]:
     return EXTENSION_MAP.get(filepath.suffix.lower(), [])
 
 
-def _is_symlink(path: Path) -> bool:
-    """Return True if *path* is a symlink. Never raises."""
-    try:
-        return path.is_symlink()
-    except OSError:
-        return False
+def _lstat_mode(path: Path) -> int:
+    """Return the lstat mode for *path*, raising OSError if it cannot be inspected."""
+    return os.lstat(path).st_mode
 
 
 def _load_gitignore_dirs(root: Path) -> tuple[set[str], ScanDiagnostic | None]:
@@ -346,30 +535,29 @@ def _load_gitignore_dirs(root: Path) -> tuple[set[str], ScanDiagnostic | None]:
     """
     gitignore = root / ".gitignore"
     names: set[str] = set()
-    if not gitignore.is_file():
-        return names, None
     try:
-        if gitignore.stat().st_size > AUX_FILE_SIZE_LIMIT:
-            diagnostic = ScanDiagnostic(
-                code=DiagnosticCode.GITIGNORE_TOO_LARGE,
-                severity="warning",
-                path=".gitignore",
-                line=None,
-                message=(
-                    f".gitignore exceeds {AUX_FILE_SIZE_LIMIT // 1024} KB, "
-                    "skipping gitignore parsing"
-                ),
-            )
-            return names, diagnostic
-        for line in gitignore.read_text(
-            encoding="utf-8", errors="replace"
-        ).splitlines():
-            line = line.strip()
-            if not line or line.startswith(("#", "!")):
-                continue
-            line = line.rstrip("/")
-            if "/" not in line and "*" not in line:
-                names.add(line)
-    except OSError:
-        pass
+        st = gitignore.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return names, None
+    if not stat.S_ISREG(st.st_mode):
+        return names, None
+    if st.st_size > AUX_FILE_SIZE_LIMIT:
+        diagnostic = ScanDiagnostic(
+            code=DiagnosticCode.GITIGNORE_TOO_LARGE,
+            severity="warning",
+            path=".gitignore",
+            line=None,
+            message=(
+                f".gitignore exceeds {AUX_FILE_SIZE_LIMIT // 1024} KB, "
+                "skipping gitignore parsing"
+            ),
+        )
+        return names, diagnostic
+    for line in gitignore.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", "!")):
+            continue
+        line = line.rstrip("/")
+        if "/" not in line and "*" not in line:
+            names.add(line)
     return names, None

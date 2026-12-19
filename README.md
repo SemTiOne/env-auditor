@@ -99,6 +99,8 @@ ignore_keys = ["CI"]
 
 CLI flags always override config file values.
 
+Missing env files are skipped with a warning; the remaining files are still audited, and if no env file exists all code references are reported as undocumented. An unreadable env file, or an unreadable, malformed, or oversized config file, produces an incomplete report with exit code `2`.
+
 `ignore_keys` excludes specific variable names from every category (undocumented, stale, missing values, required). `required_keys` is the inverse: names that must appear in at least one env file; always reported as a failure if absent, whether or not they're referenced in code (useful for infra-only vars like `DATABASE_URL` that no source file ever touches directly).
 
 ## Supported languages
@@ -135,7 +137,9 @@ Dynamic references like `process.env[someVariable]` are flagged separately, they
 |---|---|
 | `0` | Clean |
 | `1` | Undocumented vars found, stale vars with `--strict`, or missing `required_keys` |
-| `2` | Tool error — bad args, missing files, etc. |
+| `2` | Tool or configuration error, or an incomplete scan (skipped supported files/lines, unreadable files, invalid encoding, traversal errors, invalid input path) |
+
+An incomplete scan still reports the findings and diagnostics it collected. Text output shows `Result: INCOMPLETE`; JSON sets `"status": "incomplete"` and legacy `"result": "fail"`.
 
 ## CI integration
 
@@ -174,8 +178,8 @@ For monorepos, run per-service:
 ## Security
 
 - Symlinks are never followed
-- Supported source files over 1 MB are skipped (with a warning); unsupported file types are ignored before the size check
-- Lines over 2000 characters are skipped (ReDoS protection)
+- Supported source files over 1 MB are skipped and make the scan incomplete (exit code 2); unsupported file types are ignored before the size check
+- Lines over 2000 characters are skipped and make the scan incomplete (exit code 2) to limit ReDoS exposure
 - `--exclude` paths are validated to be within the scan root; path traversal rejected
 - Actual `.env` values are never stored, logged, or printed; only key names
 - No network calls, no telemetry, entirely local

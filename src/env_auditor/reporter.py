@@ -3,8 +3,16 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from env_auditor.audit import AuditResult
+from env_auditor.audit import AuditResult, AuditStatus
 from env_auditor.colors import get_colors
+from env_auditor.models import ScanDiagnostic
+
+
+def _ordered_diagnostics(result: AuditResult) -> list[ScanDiagnostic]:
+    return sorted(
+        result.scan.diagnostics,
+        key=lambda d: (d.path, d.line if d.line is not None else -1, d.code.value),
+    )
 
 
 def render_text(result: AuditResult, *, use_color: bool = True) -> str:
@@ -12,7 +20,7 @@ def render_text(result: AuditResult, *, use_color: bool = True) -> str:
     c = get_colors(use_color)
     diff = result.diff
     scan = result.scan
-    passed = result.passed
+    status = result.status
     ignore_stale = result.ignore_stale
     ignore_missing = result.ignore_missing
     ignore_keys = set(result.ignore_keys)
@@ -83,13 +91,38 @@ def render_text(result: AuditResult, *, use_color: bool = True) -> str:
             lines.append(f"   {c.DIM}{ref.file}:{ref.line}{c.RESET}  →  {ref.raw}")
         lines.append("")
 
+    diagnostics = _ordered_diagnostics(result)
+    if diagnostics:
+        heading = (
+            f"{len(diagnostics)} scan diagnostic{'s' if len(diagnostics) != 1 else ''}"
+        )
+        if status is AuditStatus.INCOMPLETE:
+            heading += " — scan incomplete"
+        lines.append(f"{c.YELLOW}⚠  {heading}{c.RESET}")
+        for diagnostic in diagnostics:
+            location = diagnostic.path
+            if diagnostic.line is not None:
+                location += f":{diagnostic.line}"
+            lines.append(
+                f"   {c.BOLD}{diagnostic.code.value}{c.RESET}  "
+                f"{c.DIM}{location}{c.RESET}  {diagnostic.message}"
+            )
+        lines.append("")
+
     lines.append(sep)
 
-    result_label = f"{c.GREEN}PASS{c.RESET}" if passed else f"{c.RED}FAIL{c.RESET}"
-    exit_note = "" if passed else "  (exit code 1)"
+    if status is AuditStatus.PASS:
+        result_label = f"{c.GREEN}PASS{c.RESET}"
+        exit_note = ""
+    elif status is AuditStatus.FAIL:
+        result_label = f"{c.RED}FAIL{c.RESET}"
+        exit_note = "  (exit code 1)"
+    else:
+        result_label = f"{c.YELLOW}INCOMPLETE{c.RESET}"
+        exit_note = "  (exit code 2)"
     lines.append(f"Result: {result_label}{exit_note}")
 
-    if not passed and not undoc and not req_missing and ignore_stale:
+    if status is AuditStatus.FAIL and not undoc and not req_missing and ignore_stale:
         # The only other failure condition (--strict + stale vars) is true,
         # but --ignore-stale hid the stale section above. Without this note
         # the report would show FAIL with no visible reason at all.
@@ -105,7 +138,7 @@ def render_json(result: AuditResult) -> str:
     """Render a machine-readable JSON audit report."""
     diff = result.diff
     scan = result.scan
-    passed = result.passed
+    status = result.status
     ignore_stale = result.ignore_stale
     ignore_missing = result.ignore_missing
     ignore_keys = set(result.ignore_keys)
@@ -126,8 +159,21 @@ def render_json(result: AuditResult) -> str:
         {"file": r.file, "line": r.line, "raw": r.raw} for r in scan.dynamic_refs
     ]
 
+    diagnostic_list = [
+        {
+            "code": d.code.value,
+            "severity": d.severity,
+            "path": d.path,
+            "line": d.line,
+            "message": d.message,
+        }
+        for d in _ordered_diagnostics(result)
+    ]
+
     payload: dict[str, Any] = {
-        "result": "pass" if passed else "fail",
+        "result": "pass" if status is AuditStatus.PASS else "fail",
+        "status": status.value,
+        "exit_code": result.exit_code,
         "summary": {
             "undocumented": len(undoc),
             "required_missing": len(req_missing),
@@ -146,12 +192,13 @@ def render_json(result: AuditResult) -> str:
     if not ignore_missing:
         payload["missing_values"] = sorted(diff.missing_values - ignore_keys)
 
-    if not passed and not undoc and not req_missing and ignore_stale:
+    if status is AuditStatus.FAIL and not undoc and not req_missing and ignore_stale:
         payload["note"] = (
             "Failed due to stale variables under --strict; rerun without "
             "--ignore-stale to see them (suppressed from this output)."
         )
 
     payload["dynamic_refs"] = dynamic_list
+    payload["diagnostics"] = diagnostic_list
 
     return json.dumps(payload, indent=2)
