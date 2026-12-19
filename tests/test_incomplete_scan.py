@@ -518,6 +518,40 @@ def test_scan_root_stat_value_error_is_incomplete(tmp_path, capsys, monkeypatch)
     assert "PASS" not in out
 
 
+def test_scan_root_permission_error_is_incomplete(tmp_path, capsys, monkeypatch):
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    scan_root = tmp_path.resolve()
+    deny_path_access(monkeypatch, scan_root)
+    original_is_dir = Path.is_dir
+
+    def deny_is_dir(self, *args, **kwargs):
+        if self == scan_root:
+            # Simulate Python < 3.14 letting PermissionError escape is_dir().
+            raise PermissionError(13, "Permission denied", str(self))
+        return original_is_dir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_dir", deny_is_dir)
+
+    code, out, err = run_cli(scan_args(tmp_path, env_path, "--format", "json"), capsys)
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    diagnostic = next(
+        d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"
+    )
+    assert diagnostic["severity"] == "error"
+    assert diagnostic["path"] == "."
+    assert diagnostic["line"] is None
+    assert diagnostic["message"] == "cannot access input path: Permission denied"
+    assert str(tmp_path) not in diagnostic["message"]
+    assert "env-auditor: error:" in err
+    assert "Traceback" not in err
+    assert "PASS" not in out
+
+
 def test_partial_env_read_failure_has_no_unproven_policy_findings(
     tmp_path, capsys, monkeypatch
 ):
@@ -657,6 +691,57 @@ def test_unreadable_env_file_makes_scan_incomplete(tmp_path, capsys, monkeypatch
     assert "env-auditor: warning: cannot read" not in err
     assert "Traceback" not in err
     assert "PASS" not in out
+
+
+def test_multiple_unreadable_env_files_each_produce_diagnostic(
+    tmp_path, capsys, monkeypatch
+):
+    env_path = write_project(tmp_path, 'os.environ["VISIBLE"]\n', "VISIBLE=1\n")
+    production = tmp_path / "production.env"
+    staging = tmp_path / "staging.env"
+    production.write_text("PROD_KEY=1\n", encoding="utf-8")
+    staging.write_text("STAGING_KEY=1\n", encoding="utf-8")
+    unreadable = {production, staging}
+    original_read_text = Path.read_text
+
+    def deny_env_read(self, *args, **kwargs):
+        if self in unreadable:
+            raise PermissionError(13, "Permission denied", str(self))
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", deny_env_read)
+
+    code, out, err = run_cli(
+        scan_args(
+            tmp_path,
+            env_path,
+            "--env",
+            str(production),
+            "--env",
+            str(staging),
+            "--format",
+            "json",
+        ),
+        capsys,
+    )
+
+    data = json.loads(out)
+    assert code == 2
+    assert data["status"] == "incomplete"
+    assert data["exit_code"] == 2
+    assert data["result"] == "fail"
+    diagnostics = [d for d in data["diagnostics"] if d["code"] == "INPUT_PATH_INVALID"]
+    assert [d["path"] for d in diagnostics] == ["production.env", "staging.env"]
+    assert all(d["severity"] == "error" for d in diagnostics)
+    assert all(d["line"] is None for d in diagnostics)
+    assert all(
+        d["message"] == "cannot access input path: Permission denied"
+        for d in diagnostics
+    )
+    assert data["stale"] == []
+    assert data["missing_values"] == []
+    assert "PASS" not in out
+    assert err.count("env-auditor: error:") == 2
 
 
 def test_unreadable_gitignore_makes_scan_incomplete(tmp_path, capsys, monkeypatch):

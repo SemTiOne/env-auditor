@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 import stat
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -178,7 +178,7 @@ def scan_directory(
     extra_exclude: list[Path] | None = None,
     *,
     input_path_error: Exception | None = None,
-    preflight_diagnostic: ScanDiagnostic | None = None,
+    preflight_diagnostics: Sequence[ScanDiagnostic] = (),
 ) -> ScanResult:
     """Walk *root* recursively and extract all env var references.
 
@@ -200,9 +200,9 @@ def scan_directory(
         extra_exclude: Additional resolved absolute paths to exclude.
         input_path_error: Resolution failure from the caller. When provided,
             it is reported as INPUT_PATH_INVALID without accessing *root*.
-        preflight_diagnostic: Structured diagnostic from the caller for a
-            config or input path failure before scanning. When provided, it is
-            included in the result without accessing *root*.
+        preflight_diagnostics: Structured diagnostics from the caller for
+            config or input path failures before scanning. When non-empty,
+            they are included in the result without accessing *root*.
 
     Returns:
         ScanResult containing references, dynamic refs, and diagnostics for
@@ -237,8 +237,8 @@ def scan_directory(
         )
         return result
 
-    if preflight_diagnostic is not None:
-        result.diagnostics.append(preflight_diagnostic)
+    if preflight_diagnostics:
+        result.diagnostics.extend(preflight_diagnostics)
         return result
 
     try:

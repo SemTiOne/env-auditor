@@ -5,7 +5,7 @@ import re
 import sys
 from dataclasses import replace
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISREG
 from typing import NoReturn
 
 from env_auditor import __version__
@@ -148,6 +148,18 @@ def _resolve_scan_root(raw_path: str) -> tuple[Path, Exception | None]:
         return Path(raw_path).resolve(), None
     except (OSError, ValueError, RuntimeError) as exc:
         return Path(raw_path), exc
+
+
+def _is_accessible_dir(path: Path) -> bool:
+    """Return True if *path* stats as a directory without raising.
+
+    ``Path.is_dir()`` lets permission errors propagate on Python < 3.14, so
+    check ``stat()`` directly and let the scanner report access failures.
+    """
+    try:
+        return S_ISDIR(path.stat().st_mode)
+    except (OSError, ValueError):
+        return False
 
 
 def _resolve_env_files(raw_files: list[str], scan_root: Path) -> list[Path]:
@@ -383,12 +395,14 @@ def _run_audit(
     """
     env_paths: list[Path] = []
     extra_exclude: list[Path] = []
-    preflight = preflight_diagnostic
-    if input_path_error is None and preflight is None and root_usable:
+    preflight: list[ScanDiagnostic] = (
+        [preflight_diagnostic] if preflight_diagnostic is not None else []
+    )
+    if input_path_error is None and not preflight and root_usable:
         try:
             env_paths = _resolve_env_files(cfg.env_files, scan_root)
         except (_InputPathError, OSError, ValueError, RuntimeError) as exc:
-            preflight = _preflight_diagnostic(exc, scan_root)
+            preflight = [_preflight_diagnostic(exc, scan_root)]
         else:
             if not env_paths:
                 print(
@@ -401,28 +415,30 @@ def _run_audit(
                 try:
                     extra_exclude = _resolve_exclude_dirs(cfg.exclude_dirs, scan_root)
                 except (_InputPathError, OSError, ValueError, RuntimeError) as exc:
-                    preflight = _preflight_diagnostic(exc, scan_root)
+                    preflight = [_preflight_diagnostic(exc, scan_root)]
 
     parsed_env = parse_env_files([])
-    if input_path_error is None and preflight is None:
+    if input_path_error is None and not preflight:
         env_read_errors: list[tuple[Path, OSError]] = []
         parsed_env = parse_env_files(
             env_paths,
             on_read_error=lambda path, exc: env_read_errors.append((path, exc)),
         )
         if env_read_errors:
-            error_path, error = env_read_errors[0]
-            preflight = _preflight_diagnostic(
-                error,
-                scan_root,
-                _project_path(error_path, scan_root),
-            )
+            preflight = [
+                _preflight_diagnostic(
+                    error,
+                    scan_root,
+                    _project_path(error_path, scan_root),
+                )
+                for error_path, error in env_read_errors
+            ]
 
     scan_result = scan_directory(
         scan_root,
         extra_exclude=extra_exclude or None,
         input_path_error=input_path_error,
-        preflight_diagnostic=preflight,
+        preflight_diagnostics=preflight,
     )
     for diagnostic in scan_result.diagnostics:
         print(
@@ -487,7 +503,7 @@ def main(argv: list[str] | None = None) -> None:
     use_color = (not args.no_color) and supports_color()
 
     scan_root, input_path_error = _resolve_scan_root(args.path)
-    root_usable = input_path_error is None and scan_root.is_dir()
+    root_usable = input_path_error is None and _is_accessible_dir(scan_root)
     cfg, config_diagnostic = _build_config(args, scan_root, root_usable=root_usable)
 
     exit_code, output = _run_audit(
